@@ -1178,12 +1178,14 @@ fn a_v10_split_payment_database_receives_the_catalogue_and_keeps_split_requests(
         seed_order_with_payments(&pool).await;
         sqlx::query("INSERT INTO counter_split_payment_requests(request_id,order_id,cash_payment_id,upi_payment_id,payload_hash,created_at) VALUES('existing-split','order-1','pay-advance','pay-later','hash',?)")
             .bind(RECEIVED_AT).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO print_jobs(id,order_id,kind,state,payload_json,created_at,updated_at) VALUES('existing-bill','order-1','bill','pending','{}',?1,?1)")
+            .bind(RECEIVED_AT).execute(&pool).await.unwrap();
         pool.close().await;
 
         let upgraded = open(&temporary.path).await;
         assert_eq!(upgraded.info().error, None);
         let pool = &upgraded.pools().unwrap().writer;
-        assert_eq!(user_version(pool).await, 11);
+        assert_eq!(user_version(pool).await, SCHEMA_VERSION);
         assert_eq!(
             garment_text(pool, "g-shirt", "name_en").await,
             "Shirt / T-shirt"
@@ -1195,6 +1197,13 @@ fn a_v10_split_payment_database_receives_the_catalogue_and_keeps_split_requests(
         let split: (String, String) = sqlx::query_as("SELECT cash_payment_id, upi_payment_id FROM counter_split_payment_requests WHERE request_id='existing-split'")
             .fetch_one(pool).await.unwrap();
         assert_eq!(split, ("pay-advance".into(), "pay-later".into()));
+        let bill: (String, bool, String) = sqlx::query_as(
+            "SELECT state,skipped,payload_json FROM print_jobs WHERE id='existing-bill'",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(bill, ("pending".into(), false, "{}".into()));
     });
 }
 

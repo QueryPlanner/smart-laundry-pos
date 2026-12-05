@@ -234,6 +234,47 @@ fn commands_round_trip_through_mock_ipc() {
 }
 
 #[test]
+fn customer_list_accepts_both_old_requests_and_repeat_filters_through_ipc() {
+    let live = TempDirectory::new();
+    let path = live.database_path();
+    tauri::async_runtime::block_on(async {
+        let state = DatabaseState::open(path.clone()).await;
+        sqlx::query("INSERT INTO customers(id,customer_code,name,phone,created_at,updated_at,origin_device_id) VALUES('first-time','C-1','First-time customer','9000000001',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'test')")
+            .execute(state.writer_pool().unwrap())
+            .await
+            .expect("fixture customer should be saved");
+        state.close_pools().await;
+    });
+    let responses = run_mock_app(
+        move |_| Ok(path),
+        vec![
+            (
+                "counter_list_customers".to_string(),
+                json!({"search": "", "offset": 0, "limit": 100}),
+            ),
+            (
+                "counter_list_customers".to_string(),
+                json!({"search": "", "offset": 0, "limit": 101, "filter": {"sort": "mostOrders", "repeatOnly": true}}),
+            ),
+        ],
+    );
+
+    let customers = responses[0]
+        .as_ref()
+        .expect("old request should still list the customer")
+        .as_array()
+        .expect("the customer list should serialize as an array");
+    assert_eq!(customers.len(), 1);
+    assert_eq!(customers[0]["name"], "First-time customer");
+    assert_eq!(
+        responses[1]
+            .as_ref()
+            .expect("repeat filter should be accepted"),
+        &json!([])
+    );
+}
+
+#[test]
 fn the_raw_sql_bridge_and_unguarded_backup_commands_are_not_registered() {
     let live = TempDirectory::new();
     let path = live.database_path();

@@ -24,6 +24,11 @@ interface OrderSummaryProps {
   onQuantity: (garmentId: string, quantity: number, serviceId?: string) => void;
   /** Change the price of one line for this bill only; `undefined` restores the rate-card price. */
   onPrice: (garmentId: string, serviceId: string, priceMinor: number | undefined) => void;
+  printBill: boolean;
+  onPrintBill: (print: boolean) => void;
+  tagOverrides: Record<string, boolean>;
+  /** `undefined` restores the service's default tag choice. */
+  onTag: (garmentId: string, serviceId: string, tagged: boolean | undefined) => void;
   onSave: () => void;
   /** Show the bill on screen before saving. Stores nothing. */
   onPreview: () => void;
@@ -57,8 +62,15 @@ const PriceField = ({ label, chargedMinor, listMinor, onChange }: { label: strin
 };
 
 /** Summary of the order being taken. Nothing is paid now: the customer pays when collecting. */
-export const OrderSummary = ({ catalogue, lines, quote, quoteFailed, customer, discount, onDiscount, onRemove, onQuantity, onPrice, onSave, onPreview, onClear, busy }: OrderSummaryProps) => {
-  const items = Object.entries(lines).filter(([, quantity]) => quantity > 0);
+export const OrderSummary = ({ catalogue, lines, quote, quoteFailed, customer, discount, onDiscount, onRemove, onQuantity, onPrice, printBill, onPrintBill, tagOverrides, onTag, onSave, onPreview, onClear, busy }: OrderSummaryProps) => {
+  const items = Object.entries(lines).filter(([, quantity]) => quantity > 0).map(([key, quantity]) => {
+    const [garmentId, serviceId] = key.split('|');
+    const garment = catalogue?.garments.find(x => x.id === garmentId);
+    const service = catalogue?.services.find(x => x.id === serviceId);
+    const taggedByDefault = service?.key !== 'iron';
+    return { key, quantity, garmentId, serviceId, garment, service, taggedByDefault, tagged: tagOverrides[key] ?? taggedByDefault };
+  });
+  const shouldPrint = printBill || items.some(item => item.tagged);
   // The quote is worked out again after every change. The price box keeps to the last one meanwhile, so
   // it stays open (and keeps the typing) instead of vanishing until the new price arrives.
   const lastQuote = useRef(quote);
@@ -93,10 +105,7 @@ export const OrderSummary = ({ catalogue, lines, quote, quoteFailed, customer, d
       </div>
       {items.length === 0
         ? <p className="counter-empty">Tap a service on a garment to add it.</p>
-        : <div className="counter-summary-lines">{items.map(([key, quantity]) => {
-          const [garmentId, serviceId] = key.split('|');
-          const garment = catalogue?.garments.find(x => x.id === garmentId);
-          const service = catalogue?.services.find(x => x.id === serviceId);
+        : <div className="counter-summary-lines">{items.map(({ key, quantity, garmentId, serviceId, garment, service, taggedByDefault, tagged }) => {
           const line = quote?.lines.find(x => x.garmentId === garmentId && x.serviceId === serviceId);
           const priced = lastQuote.current?.lines.find(x => x.garmentId === garmentId && x.serviceId === serviceId);
           return (
@@ -108,6 +117,11 @@ export const OrderSummary = ({ catalogue, lines, quote, quoteFailed, customer, d
                 <input aria-label={`${garment?.nameEn} summary quantity`} value={quantity} type="number" min="0" onChange={event => onQuantity(garmentId, Math.max(0, Math.floor(Number(event.target.value) || 0)), serviceId)} />
                 <button aria-label={`Increase ${garment?.nameEn}`} onClick={() => onQuantity(garmentId, quantity + 1, serviceId)}><Plus /></button>
               </div>
+              <label className="counter-print-choice">
+                <input type="checkbox" checked={tagged} aria-label={`Print tags for ${garment?.nameEn} · ${service?.name}`}
+                  onChange={event => onTag(garmentId, serviceId, event.target.checked === taggedByDefault ? undefined : event.target.checked)} />
+                Print tags
+              </label>
               {priced && <PriceField key={`${key}|${priced.listPriceMinor}`} label={`${garment?.nameEn} price for this bill`} chargedMinor={priced.unitPriceMinor} listMinor={priced.listPriceMinor} onChange={price => onPrice(garmentId, serviceId, price)} />}
             </div>
           );
@@ -135,7 +149,11 @@ export const OrderSummary = ({ catalogue, lines, quote, quoteFailed, customer, d
         {manualMinor > 0 && <div><span>Extra discount</span><strong>-{money(manualMinor)}</strong></div>}
         <div className="balance"><span>Total</span><strong>{amount(q => q.totalMinor)}</strong></div>
       </div>
-      <Button className="counter-save" disabled={cannotSave} onClick={onSave}>{busy ? 'Saving and dispatching…' : 'Save & Print'}</Button>
+      <label className="counter-print-choice counter-print-bill">
+        <input type="checkbox" checked={printBill} onChange={event => onPrintBill(event.target.checked)} />
+        Print customer bill
+      </label>
+      <Button className="counter-save" disabled={cannotSave} onClick={onSave}>{busy ? 'Saving order…' : shouldPrint ? 'Save & Print' : 'Save order'}</Button>
       <Button variant="outline" className="counter-touch counter-preview-button" disabled={cannotSave} onClick={onPreview}>Preview bill</Button>
       {blocker && <p className="counter-save-reason">{blocker}</p>}
       {(items.length > 0 || customer.name.trim() !== '' || customer.phone.trim() !== '') && (confirmClear

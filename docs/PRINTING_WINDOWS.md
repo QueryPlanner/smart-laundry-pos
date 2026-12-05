@@ -1,6 +1,6 @@
 # Printing: setup and document contract
 
-The app prints two things for every saved order: a customer bill on a Canon laser printer (A4) and one tag per tagged piece on a TSC TE244 label printer (50 mm stock). A garment ordered as Iron only gets no tag. Admin saves one Windows queue for each in Admin > Printers. The app sends documents to those queues through the operating system and never changes the Windows default printer.
+The app can print a customer bill on a Canon laser printer (A4) and one tag per tagged piece on a TSC TE244 label printer (50 mm stock). At checkout, staff can skip the bill or change tag choices on each garment and service line. Bills start selected and Iron tags start unchecked. Admin saves one Windows queue for each in Admin > Printers. The app sends documents to those queues through the operating system and never changes the Windows default printer.
 
 Important limits, stated once here:
 
@@ -77,7 +77,7 @@ The bill must pass a money check before printing: every line total equals unit p
 
 ### Tags (TSC, 50 mm wide continuous roll)
 
-One continuous strip contains the tags for a batch, so a bill prints one tag position for each tagged piece (a pair of shoes is one piece). Pieces ordered as Iron only are not tagged and take no position; a bill with no tagged pieces prints no tags at all. The 30 mm default pitch is configurable from 30–200 mm. The batch adds a single 10 mm trailing feed after the piece that physically exits last; the current TSC output order makes Piece 1 exit last. Each tag shows:
+One continuous strip contains the tags for a batch, with one position for each tagged piece (a pair of shoes is one piece). Untagged pieces, including Iron pieces at their default setting, use no space on the strip. The 30 mm default pitch is configurable from 30–200 mm. The batch adds a single 10 mm trailing feed after the piece that physically exits last; the current TSC output order makes Piece 1 exit last. Each tag shows:
 
 ```
 Bill 202610170001

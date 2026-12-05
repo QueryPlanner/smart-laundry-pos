@@ -3,6 +3,7 @@ use chrono::{Duration, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::{Column, Row, SqlitePool, TypeInfo, ValueRef};
+use std::collections::HashMap;
 use std::sync::Mutex;
 use uuid::Uuid;
 
@@ -448,6 +449,23 @@ pub struct SaveInput {
     pub idempotency_key: String,
     pub payment: Option<PaymentInput>,
     pub reviewed_quote: Quote,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub print_preferences: Option<PrintPreferences>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrintPreferences {
+    pub print_bill: bool,
+    pub tags: Vec<TagChoice>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TagChoice {
+    pub garment_id: String,
+    pub service_id: String,
+    pub tagged: bool,
 }
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -456,7 +474,7 @@ pub struct QuoteLine {
     pub service_id: String,
     pub garment: String,
     pub service: String,
-    /// The service's stable key (`wash`, `iron`, `dry_clean`, and `wash_iron`, which is the "Starch" service since v6). `iron` pieces are untagged.
+    /// Stable service key. `iron` pieces are untagged by default.
     pub service_key: String,
     pub quantity: u32,
     /// The price charged per piece: the rate-card price, or the one typed for this bill.
@@ -2353,17 +2371,43 @@ async fn customer_id_for_order(
     Ok(customer_id)
 }
 
+type TagChoices = HashMap<(String, String), bool>;
+
+fn tag_choices(quote: &Quote, choices: &[TagChoice]) -> Result<TagChoices, String> {
+    let mut tags = HashMap::new();
+    for choice in choices {
+        if !quote.lines.iter().any(|line| {
+            line.garment_id == choice.garment_id && line.service_id == choice.service_id
+        }) {
+            return Err(
+                "A tag preference refers to a garment and service outside the order.".into(),
+            );
+        }
+        if tags
+            .insert(
+                (choice.garment_id.clone(), choice.service_id.clone()),
+                choice.tagged,
+            )
+            .is_some()
+        {
+            return Err("Choose a tag preference once for each order line.".into());
+        }
+    }
+    Ok(tags)
+}
+
 /// Writes one order item per quote line, in quote order, and the pieces that carry the garments.
 /// Returns the pieces and how many of them are tagged.
 ///
-/// Tagged pieces (every service except plain ironing) take positions 1..T; untagged pieces (ironing
-/// only) follow at T+1..N, so the tags a customer carries are always numbered 1..T.
+/// Tagged pieces take positions 1..T and untagged pieces follow at T+1..N,
+/// so the physical tags are always numbered 1..T.
 async fn insert_lines_and_pieces(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     order_id: &str,
     order_no: &str,
     quote: &Quote,
     received: &str,
+    tag_choices: &TagChoices,
 ) -> Result<(Vec<Piece>, u32), String> {
     // The bill number is the shop day followed by the day's sequence; the piece ids reuse both.
     let day = &order_no[..8];
@@ -2371,31 +2415,31 @@ async fn insert_lines_and_pieces(
         .parse()
         .map_err(|_| "Bad order number.".to_string())?;
     // One order item per quote line, in quote order.
-    let mut item_ids = Vec::new();
+    let mut items = Vec::new();
     for line in &quote.lines {
         let item_id = Uuid::new_v4().to_string();
         sqlx::query("INSERT INTO order_items(id,order_id,service_id,item_name,service_name,service_type,quantity,weight_kg,rate,line_total,created_at,garment_id,service_method_id,unit_price_minor,line_total_minor,rate_version) VALUES(?,?,?,?,?,'piece',?,0,?,?,?,?,?,?,?,?)")
     .bind(&item_id).bind(order_id).bind(&line.service_id).bind(&line.garment).bind(&line.service).bind(line.quantity).bind(line.unit_price_minor as f64/100.0).bind(line.line_total_minor as f64/100.0).bind(received).bind(&line.garment_id).bind(&line.service_id).bind(line.unit_price_minor).bind(line.line_total_minor).bind(line.rate_version).execute(&mut **tx).await.map_err(db_err)?;
-        item_ids.push(item_id);
+        let tagged = tag_choices
+            .get(&(line.garment_id.clone(), line.service_id.clone()))
+            .copied()
+            .unwrap_or(line.service_key != "iron");
+        items.push((line, item_id, tagged));
     }
-    // Tagged pieces (every service except plain ironing) take positions 1..T; untagged pieces
-    // (ironing only) follow at T+1..N, so the tags a customer carries are always numbered 1..T.
-    let tagged_total: u32 = quote
-        .lines
+    let tagged_total: u32 = items
         .iter()
-        .filter(|line| line.service_key != "iron")
-        .map(|line| line.quantity)
+        .filter(|(_, _, tagged)| *tagged)
+        .map(|(line, _, _)| line.quantity)
         .sum();
     let mut all_pieces = Vec::new();
-    for untagged_pass in [false, true] {
-        for (line, item_id) in quote.lines.iter().zip(&item_ids) {
-            if (line.service_key == "iron") != untagged_pass {
+    for tagged in [true, false] {
+        for (line, item_id, has_tag) in &items {
+            if *has_tag != tagged {
                 continue;
             }
             for _ in 0..line.quantity {
                 let pid = Uuid::new_v4().to_string();
                 let position = all_pieces.len() as u32 + 1;
-                let tagged = !untagged_pass;
                 let short = format!("{}{seq:04}-{position}", &day[2..]);
                 all_pieces.push(Piece {
                     id: pid.clone(),
@@ -2469,6 +2513,12 @@ async fn save_order_at(
             "Rates or the promised time changed. Review the refreshed quote before saving.".into(),
         );
     }
+    let print_preferences = input.print_preferences.as_ref();
+    let tags = tag_choices(
+        &quote,
+        print_preferences.map_or(&[], |preferences| preferences.tags.as_slice()),
+    )?;
+    let skip_bill = print_preferences.is_some_and(|preferences| !preferences.print_bill);
     // An advance is optional: nothing now, part of the total, or the full amount.
     if let Some(payment) = &input.payment {
         if quote.total_minor == 0 {
@@ -2569,7 +2619,7 @@ async fn save_order_at(
     sqlx::query("INSERT INTO counter_order_requests(idempotency_key,order_id,payload_hash,created_at) VALUES(?,?,?,?)")
         .bind(&input.idempotency_key).bind(&oid).bind(&payload_hash).bind(&received).execute(&mut *tx).await.map_err(db_err)?;
     let (all_pieces, tagged_total) =
-        insert_lines_and_pieces(&mut tx, &oid, &order_no, &quote, &received).await?;
+        insert_lines_and_pieces(&mut tx, &oid, &order_no, &quote, &received, &tags).await?;
     if let Some(payment) = &input.payment {
         sqlx::query("INSERT INTO payments(id,order_id,amount,method,reference_number,recorded_at,recorded_by,created_at,updated_at,origin_device_id,kind) VALUES(?,?,?,?,?,?,?,?,?,?,'advance')")
    .bind(Uuid::new_v4().to_string()).bind(&oid).bind(paid as f64/100.0).bind(&payment.method).bind(&payment.reference).bind(&received).bind(&actor.id).bind(&received).bind(&received).bind("counter").execute(&mut *tx).await.map_err(db_err)?;
@@ -2611,8 +2661,8 @@ async fn save_order_at(
         documents.push(("tags", crate::printing::PrintDocument::Tags(tags)));
     }
     for (kind, doc) in documents {
-        sqlx::query("INSERT INTO print_jobs(id,order_id,kind,state,payload_json,created_at,updated_at) VALUES(?,?,?,'pending',?,?,?)")
-      .bind(Uuid::new_v4().to_string()).bind(&oid).bind(kind).bind(serde_json::to_string(&doc).map_err(|e|e.to_string())?).bind(&received).bind(&received).execute(&mut *tx).await.map_err(db_err)?;
+        sqlx::query("INSERT INTO print_jobs(id,order_id,kind,state,payload_json,created_at,updated_at,skipped) VALUES(?,?,?,'pending',?,?,?,?)")
+      .bind(Uuid::new_v4().to_string()).bind(&oid).bind(kind).bind(serde_json::to_string(&doc).map_err(|e|e.to_string())?).bind(&received).bind(&received).bind(kind == "bill" && skip_bill).execute(&mut *tx).await.map_err(db_err)?;
     }
     audit(&mut tx, &actor.id, "order_saved", "order", &oid, &received).await?;
     // A discount given by hand leaves a trail: who gave how much, on what.
@@ -2774,6 +2824,17 @@ pub async fn edit_order(
         if matched > 0 {
             return Err("Some items were already packed or handed over, so the items and quantities cannot change. You can still change prices, the customer and payments.".into());
         }
+        let previous_tags = sqlx::query_as::<_, (String, String, bool)>(
+            "SELECT DISTINCT garment_id,service_id,tagged FROM order_pieces \
+             WHERE order_id=? AND garment_id IS NOT NULL AND service_id IS NOT NULL",
+        )
+        .bind(order_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db_err)?
+        .into_iter()
+        .map(|(garment, service, tagged)| ((garment, service), tagged))
+        .collect();
         sqlx::query("DELETE FROM order_pieces WHERE order_id=?")
             .bind(order_id)
             .execute(&mut *tx)
@@ -2784,7 +2845,15 @@ pub async fn edit_order(
             .execute(&mut *tx)
             .await
             .map_err(db_err)?;
-        insert_lines_and_pieces(&mut tx, order_id, &order_no, &quote, &received).await?;
+        insert_lines_and_pieces(
+            &mut tx,
+            order_id,
+            &order_no,
+            &quote,
+            &received,
+            &previous_tags,
+        )
+        .await?;
     }
     let customer_id = customer_id_for_order(&mut tx, &input.order.customer, &phone, &at).await?;
     sqlx::query("UPDATE orders SET customer_id=?,customer_name=?,customer_phone=?,subtotal=?,discount_type=?,discount_value=?,discount_amount=?,total_amount=?,updated_at=?,version=version+1 WHERE id=?")
@@ -2838,9 +2907,7 @@ pub async fn edit_order(
         .ok_or("Order not found.".into())
 }
 
-/// Replaces the order's print documents after an edit: pending jobs are dropped, and the edited bill
-/// and tags are stored as failed jobs so a reprint (and the bill preview) use them, while nothing
-/// prints until staff choose to.
+/// Replaces the order's print documents after an edit. Staff choose when to print the new output.
 #[allow(clippy::too_many_arguments)]
 async fn queue_edited_documents(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
@@ -2854,14 +2921,15 @@ async fn queue_edited_documents(
     at: &str,
 ) -> Result<(), String> {
     const NOTE: &str = "The bill was edited. Print it again when needed.";
-    sqlx::query("UPDATE print_jobs SET state='failed',last_error='The bill was edited before this printed.',updated_at=? WHERE order_id=? AND state='pending'")
+    sqlx::query("UPDATE print_jobs SET state='failed',last_error='The bill was edited before this printed.',updated_at=? WHERE order_id=? AND state='pending' AND skipped=0")
         .bind(at).bind(order_id).execute(&mut **tx).await.map_err(db_err)?;
     // The bill keeps the shop identity it was first printed with.
-    let previous: Option<String> = sqlx::query_scalar("SELECT payload_json FROM print_jobs WHERE order_id=? AND kind='bill' AND source_job_id IS NULL ORDER BY created_at DESC,rowid DESC LIMIT 1")
+    let previous: Option<(String, bool)> = sqlx::query_as("SELECT payload_json,skipped FROM print_jobs WHERE order_id=? AND kind='bill' AND source_job_id IS NULL ORDER BY created_at DESC,rowid DESC LIMIT 1")
         .bind(order_id).fetch_optional(&mut **tx).await.map_err(db_err)?;
+    let skip_bill = previous.as_ref().is_some_and(|(_, skipped)| *skipped);
     let print_settings = crate::shop_settings::load_for_order(tx).await?;
     let header = match previous
-        .and_then(|text| serde_json::from_str::<crate::printing::PrintDocument>(&text).ok())
+        .and_then(|(text, _)| serde_json::from_str::<crate::printing::PrintDocument>(&text).ok())
     {
         Some(crate::printing::PrintDocument::Bill(old)) => old.header,
         _ => print_settings.bill_header(),
@@ -2907,10 +2975,16 @@ async fn queue_edited_documents(
         documents.push(("tags", crate::printing::PrintDocument::Tags(tags)));
     }
     for (kind, doc) in documents {
-        sqlx::query("INSERT INTO print_jobs(id,order_id,kind,state,payload_json,created_at,updated_at,last_error) VALUES(?,?,?,'failed',?,?,?,?)")
-            .bind(Uuid::new_v4().to_string()).bind(order_id).bind(kind)
+        let skipped = kind == "bill" && skip_bill;
+        let (state, last_error) = if skipped {
+            ("pending", None)
+        } else {
+            ("failed", Some(NOTE))
+        };
+        sqlx::query("INSERT INTO print_jobs(id,order_id,kind,state,payload_json,created_at,updated_at,last_error,skipped) VALUES(?,?,?,?,?,?,?,?,?)")
+            .bind(Uuid::new_v4().to_string()).bind(order_id).bind(kind).bind(state)
             .bind(serde_json::to_string(&doc).map_err(|e| e.to_string())?)
-            .bind(at).bind(at).bind(NOTE).execute(&mut **tx).await.map_err(db_err)?;
+            .bind(at).bind(at).bind(last_error).bind(skipped).execute(&mut **tx).await.map_err(db_err)?;
     }
     Ok(())
 }
@@ -4031,7 +4105,7 @@ pub async fn cancel_order(
         .await
         .map_err(db_err)?;
     refresh_payment_status_in_tx(&mut tx, order_id, true, &now).await?;
-    sqlx::query("UPDATE print_jobs SET state='failed',last_error='The order was cancelled.',updated_at=? WHERE order_id=? AND state='pending'")
+    sqlx::query("UPDATE print_jobs SET state='failed',last_error='The order was cancelled.',updated_at=? WHERE order_id=? AND state='pending' AND skipped=0")
         .bind(&now).bind(order_id)
         .execute(&mut *tx).await.map_err(db_err)?;
     audit_details(
@@ -4312,10 +4386,10 @@ async fn pieces_for_conn(
 
 async fn jobs_for(p: &SqlitePool, order: Option<&str>) -> Result<Vec<PrintJob>, String> {
     let rows = if let Some(order) = order {
-        sqlx::query("SELECT j.id,j.kind,j.state,j.printer_id,j.os_job_id,j.last_error,j.order_id,o.order_number FROM print_jobs j JOIN orders o ON o.id=j.order_id WHERE j.order_id=? ORDER BY j.created_at")
+        sqlx::query("SELECT j.id,j.kind,CASE WHEN j.skipped=1 THEN 'skipped' ELSE j.state END AS state,j.printer_id,j.os_job_id,j.last_error,j.order_id,o.order_number FROM print_jobs j JOIN orders o ON o.id=j.order_id WHERE j.order_id=? ORDER BY j.created_at")
             .bind(order).fetch_all(p).await.map_err(db_err)?
     } else {
-        sqlx::query("SELECT j.id,j.kind,j.state,j.printer_id,j.os_job_id,j.last_error,j.order_id,o.order_number FROM print_jobs j JOIN orders o ON o.id=j.order_id ORDER BY CASE WHEN j.state IN ('pending','submitting','failed','uncertain') THEN 0 ELSE 1 END, j.created_at DESC LIMIT 200")
+        sqlx::query("SELECT j.id,j.kind,CASE WHEN j.skipped=1 THEN 'skipped' ELSE j.state END AS state,j.printer_id,j.os_job_id,j.last_error,j.order_id,o.order_number FROM print_jobs j JOIN orders o ON o.id=j.order_id ORDER BY CASE WHEN j.skipped=0 AND j.state IN ('pending','submitting','failed','uncertain') THEN 0 ELSE 1 END, j.created_at DESC LIMIT 200")
             .fetch_all(p).await.map_err(db_err)?
     };
     rows.iter()
@@ -4550,12 +4624,9 @@ async fn dispatch_jobs_filter(
 ) -> Result<Vec<PrintJob>, String> {
     let a = actor(session)?;
     let p = db.writer_pool()?;
-    let profiles = get_profiles(db, session)
-        .await?
-        .ok_or("Configure both bill and tag printers in Admin settings.")?;
     let ids: Vec<String> = if let Some(job_id) = only_job {
         sqlx::query_scalar(
-            "SELECT id FROM print_jobs WHERE order_id=? AND id=? AND state='pending'",
+            "SELECT id FROM print_jobs WHERE order_id=? AND id=? AND state='pending' AND skipped=0",
         )
         .bind(order)
         .bind(job_id)
@@ -4564,22 +4635,29 @@ async fn dispatch_jobs_filter(
         .map_err(db_err)?
     } else {
         sqlx::query_scalar(
-            "SELECT id FROM print_jobs WHERE order_id=? AND state='pending' ORDER BY kind",
+            "SELECT id FROM print_jobs WHERE order_id=? AND state='pending' AND skipped=0 ORDER BY kind",
         )
         .bind(order)
         .fetch_all(p)
         .await
         .map_err(db_err)?
     };
+    if ids.is_empty() {
+        return jobs_for(p, Some(order)).await;
+    }
+    let profiles = get_profiles(db, session)
+        .await?
+        .ok_or("Configure both bill and tag printers in Admin settings.")?;
     for id in ids {
         let now = Utc::now().to_rfc3339();
         let mut tx = db.begin_counter_write().await?;
-        let row =
-            sqlx::query("SELECT kind,payload_json FROM print_jobs WHERE id=? AND state='pending'")
-                .bind(&id)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(db_err)?;
+        let row = sqlx::query(
+            "SELECT kind,payload_json FROM print_jobs WHERE id=? AND state='pending' AND skipped=0",
+        )
+        .bind(&id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?;
         let Some(row) = row else {
             tx.rollback().await.map_err(db_err)?;
             continue;
@@ -5212,6 +5290,7 @@ mod counter_tests {
             db,
             session,
             SaveInput {
+                print_preferences: None,
                 order,
                 reviewed_quote,
                 idempotency_key: key.into(),
@@ -6830,6 +6909,7 @@ mod counter_tests {
                 &db,
                 &staff,
                 SaveInput {
+                    print_preferences: None,
                     order: with(Some(500)),
                     reviewed_quote: reviewed_without,
                     idempotency_key: "mismatch".into(),
@@ -6940,6 +7020,7 @@ mod counter_tests {
             let staff = staff_fixture(&db).await;
             let reviewed = quote(&db, &staff, &order_input(1)).await.unwrap();
             let save = |key: &str| SaveInput {
+                print_preferences: None,
                 order: order_input(1),
                 reviewed_quote: reviewed.clone(),
                 idempotency_key: key.into(),
@@ -6984,6 +7065,7 @@ mod counter_tests {
             db,
             session,
             SaveInput {
+                print_preferences: None,
                 order,
                 reviewed_quote,
                 idempotency_key: key.into(),
@@ -7289,6 +7371,203 @@ mod counter_tests {
             reprint_output(&db, &staff, &saved.order_id, "bill", vec![], "iron-bill")
                 .await
                 .unwrap();
+            cleanup(db, path).await;
+        });
+    }
+
+    #[test]
+    fn checkout_can_save_an_order_without_printing_and_print_its_bill_later() {
+        tauri::async_runtime::block_on(async {
+            let path = fixture_path();
+            let db = DatabaseState::open(path.clone()).await;
+            let admin = admin_fixture(&db).await;
+            let staff = staff_fixture(&db).await;
+            let order = order_input(2);
+            let reviewed_quote = quote(&db, &staff, &order).await.unwrap();
+            let submission = |print_bill| SaveInput {
+                order: order.clone(),
+                idempotency_key: "no-checkout-output".into(),
+                payment: None,
+                reviewed_quote: reviewed_quote.clone(),
+                print_preferences: Some(PrintPreferences {
+                    print_bill,
+                    tags: vec![TagChoice {
+                        garment_id: order.items[0].garment_id.clone(),
+                        service_id: order.items[0].service_id.clone(),
+                        tagged: false,
+                    }],
+                }),
+            };
+            let saved = save_order(&db, &staff, submission(false)).await.unwrap();
+            assert_eq!(saved.pieces.len(), 2);
+            assert!(saved.pieces.iter().all(|piece| !piece.tagged));
+            assert_eq!(saved.print_jobs.len(), 1);
+            let bill = &saved.print_jobs[0];
+            assert_eq!(
+                (bill.kind.as_str(), bill.state.as_str()),
+                ("bill", "skipped")
+            );
+            let repeated = save_order(&db, &staff, submission(false)).await.unwrap();
+            assert_eq!(repeated.order_id, saved.order_id);
+            assert_eq!(repeated.print_jobs[0].id, bill.id);
+            assert!(save_order(&db, &staff, submission(true))
+                .await
+                .unwrap_err()
+                .contains("different order draft"));
+
+            drop(db);
+            let db = DatabaseState::open(path.clone()).await;
+            let jobs = dispatch_jobs(&db, &staff, &saved.order_id).await.unwrap();
+            assert_eq!(
+                jobs[0].state, "skipped",
+                "saving needs no printer for this order"
+            );
+            assert_eq!(
+                dispatch_job(&db, &staff, &bill.id).await.unwrap().state,
+                "skipped"
+            );
+            assert!(retry_job(&db, &staff, &bill.id, true).await.is_err());
+            assert!(!preview_order_bill(&db, &staff, &saved.order_id)
+                .await
+                .unwrap()
+                .pages
+                .is_empty());
+            let reprint =
+                reprint_output(&db, &staff, &saved.order_id, "bill", vec![], "bill-later")
+                    .await
+                    .unwrap();
+            assert_ne!(reprint.id, bill.id);
+            assert_eq!(reprint.state, "pending");
+            cancel_order(&db, &admin, &saved.order_id, "Wrong customer")
+                .await
+                .unwrap();
+            let jobs = list_jobs(&db, &staff, Some(&saved.order_id)).await.unwrap();
+            assert_eq!(
+                jobs.iter().find(|job| job.id == bill.id).unwrap().state,
+                "skipped"
+            );
+            cleanup(db, path).await;
+        });
+    }
+
+    #[test]
+    fn tag_overrides_apply_per_line_and_survive_a_quantity_edit() {
+        tauri::async_runtime::block_on(async {
+            let path = fixture_path();
+            let db = DatabaseState::open(path.clone()).await;
+            let admin = admin_fixture(&db).await;
+            let staff = staff_fixture(&db).await;
+            let mut order = order_input(1);
+            order.items.push(LineInput {
+                service_id: "svc-iron".into(),
+                ..order.items[0].clone()
+            });
+            let choice = |line: &LineInput, tagged| TagChoice {
+                garment_id: line.garment_id.clone(),
+                service_id: line.service_id.clone(),
+                tagged,
+            };
+            let reviewed_quote = quote(&db, &staff, &order).await.unwrap();
+            let submission = |tags| SaveInput {
+                order: order.clone(),
+                idempotency_key: "tag-overrides".into(),
+                payment: None,
+                reviewed_quote: reviewed_quote.clone(),
+                print_preferences: Some(PrintPreferences {
+                    print_bill: false,
+                    tags,
+                }),
+            };
+            assert!(save_order(
+                &db,
+                &staff,
+                submission(vec![
+                    choice(&order.items[0], false),
+                    choice(&order.items[0], true)
+                ]),
+            )
+            .await
+            .unwrap_err()
+            .contains("once for each order line"));
+            let unrelated = LineInput {
+                garment_id: "g-other".into(),
+                ..order.items[0].clone()
+            };
+            assert!(
+                save_order(&db, &staff, submission(vec![choice(&unrelated, false)]))
+                    .await
+                    .unwrap_err()
+                    .contains("outside the order")
+            );
+
+            let saved = save_order(
+                &db,
+                &staff,
+                submission(vec![
+                    choice(&order.items[0], false),
+                    choice(&order.items[1], true),
+                ]),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                (saved.pieces[0].position, saved.pieces[0].tagged),
+                (1, true)
+            );
+            assert_eq!(
+                (saved.pieces[1].position, saved.pieces[1].tagged),
+                (2, false)
+            );
+            let crate::printing::PrintDocument::Tags(tags) =
+                saved_document(&db, &saved.order_id, "tags").await
+            else {
+                panic!("tag document expected");
+            };
+            assert_eq!(tags.pieces.len(), 1);
+            assert_eq!(tags.pieces[0].piece_id, saved.pieces[0].short_id);
+            assert_eq!(tags.pieces[0].service, reviewed_quote.lines[1].service);
+            assert_eq!((tags.pieces[0].position, tags.pieces[0].total), (1, 1));
+            assert!(saved
+                .print_jobs
+                .iter()
+                .any(|job| job.kind == "tags" && job.state == "pending"));
+
+            order.items[0].quantity = 2;
+            order.items[1].quantity = 2;
+            let reviewed_total_minor = quote(&db, &admin, &order).await.unwrap().total_minor;
+            let edited = edit_order(
+                &db,
+                &admin,
+                &saved.order_id,
+                EditOrderInput {
+                    order,
+                    reason: "Correct quantity".into(),
+                    reviewed_total_minor,
+                },
+            )
+            .await
+            .unwrap();
+            let pieces = edited
+                .pieces
+                .iter()
+                .map(|piece| (piece.position, piece.tagged, &piece.service))
+                .collect::<Vec<_>>();
+            let iron = &reviewed_quote.lines[1].service;
+            let wash = &reviewed_quote.lines[0].service;
+            assert_eq!(
+                pieces,
+                vec![
+                    (1, true, iron),
+                    (2, true, iron),
+                    (3, false, wash),
+                    (4, false, wash)
+                ]
+            );
+            assert!(edited
+                .print_jobs
+                .iter()
+                .filter(|job| job.kind == "bill")
+                .all(|job| job.state == "skipped"));
             cleanup(db, path).await;
         });
     }
@@ -8203,6 +8482,7 @@ mod counter_tests {
                 &db,
                 &staff,
                 SaveInput {
+                    print_preferences: None,
                     order: failed,
                     reviewed_quote: reviewed,
                     idempotency_key: "failed-person-1".into(),
@@ -9758,6 +10038,7 @@ mod counter_tests {
                 .await
                 .unwrap();
             let input = SaveInput {
+                print_preferences: None,
                 order: order_input(1),
                 reviewed_quote: reviewed.clone(),
                 idempotency_key: "inactive".into(),
@@ -10106,6 +10387,7 @@ mod counter_tests {
 
             let reviewed_quote = quote(&db, &admin, &order_input(2)).await.unwrap();
             let save = |key: &str| SaveInput {
+                print_preferences: None,
                 order: order_input(2),
                 reviewed_quote: reviewed_quote.clone(),
                 idempotency_key: key.into(),
@@ -10258,6 +10540,7 @@ mod counter_tests {
             let input = order_input(4);
             let reviewed = quote(&db, &admin, &input).await.unwrap();
             let save = |key: &str| SaveInput {
+                print_preferences: None,
                 order: input.clone(),
                 idempotency_key: key.into(),
                 payment: Some(PaymentInput {
@@ -10527,6 +10810,7 @@ mod counter_tests {
             db,
             session,
             SaveInput {
+                print_preferences: None,
                 order,
                 reviewed_quote,
                 idempotency_key: key.into(),
