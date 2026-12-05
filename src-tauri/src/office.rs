@@ -2262,7 +2262,8 @@ mod office_tests {
             let f = fixture().await;
             let at = "2026-01-02T10:00:00.000Z";
             let ready = "ready";
-            let examples: [(_, _, _, &[(f64, &str, bool)]); 6] = [
+            type OrderSample = (f64, &'static str, bool);
+            let examples: [(_, _, _, &[OrderSample]); 6] = [
                 (
                     "tie-z",
                     "Asha Shah",
