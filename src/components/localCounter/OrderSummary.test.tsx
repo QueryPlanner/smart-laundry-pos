@@ -9,9 +9,10 @@ const catalogue: CounterCatalogue = { garments: [{ id: 'g1', key: 'shirt', nameE
 const quote: CounterQuote = { lines: [{ garmentId: 'g1', serviceId: 's1', garment: 'Shirt', service: 'Wash + Iron', quantity: 1, unitPriceMinor: 1200, listPriceMinor: 1200, lineTotalMinor: 1200, rateVersion: 2, serviceKey: 'wash_iron' }], subtotalMinor: 1200, discountPercentBp: 0, discountMinor: 0, manualDiscountMinor: 0, totalMinor: 1200, pieceCount: 1, promisedAt: '2026-10-17T11:30:00Z', catalogueVersion: '2' };
 const props = (overrides: Partial<React.ComponentProps<typeof OrderSummary>> = {}) => ({
   catalogue, lines: { 'g1|s1': 1 }, quote, customer: { name: 'Rita', phone: '9876543210' }, discount: '', onDiscount: vi.fn(),
-  onRemove: vi.fn(), onQuantity: vi.fn(), onPrice: vi.fn(), onSave: vi.fn(), onPreview: vi.fn(), onClear: vi.fn(), busy: false, quoteFailed: false, ...overrides,
+  onRemove: vi.fn(), onQuantity: vi.fn(), onPrice: vi.fn(), printBill: true, onPrintBill: vi.fn(), tagOverrides: {}, onTag: vi.fn(),
+  onSave: vi.fn(), onPreview: vi.fn(), onClear: vi.fn(), busy: false, quoteFailed: false, ...overrides,
 });
-const saveButton = () => screen.getByRole('button', { name: /Save & Print|Saving and dispatching/ }) as HTMLButtonElement;
+const saveButton = () => screen.getByRole('button', { name: /Save & Print|Saving order/ }) as HTMLButtonElement;
 const button = (name: string) => screen.getByRole('button', { name }) as HTMLButtonElement;
 afterEach(cleanup);
 
@@ -277,6 +278,6 @@ describe('OrderSummary', () => {
     expect(saveButton().disabled).toBe(true);
     view.rerender(<OrderSummary {...props({ busy: true })} />);
     expect(saveButton().disabled).toBe(true);
-    expect(saveButton().textContent).toContain('Saving and dispatching');
+    expect(saveButton().textContent).toContain('Saving order');
   });
 });

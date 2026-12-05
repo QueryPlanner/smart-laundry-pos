@@ -433,9 +433,12 @@ All colors MUST be HSL.
 .counter-draft-dot{font-size:10px;font-weight:750;text-transform:uppercase;letter-spacing:.04em;background:#fff1cc;color:#855c19;border-radius:999px;padding:2px 7px}
 .counter-clear-draft{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:8px;font-size:13px}
 .counter-line-price-toggle{font-size:12px;padding:0}
+.counter-print-choice{display:flex;align-items:center;gap:8px;min-height:32px;font-size:13px;font-weight:600;cursor:pointer}
+.counter-print-choice input{width:17px;height:17px;accent-color:#187553}
+.counter-print-bill{margin:4px 0 8px}
 .counter-job-state{display:inline-flex;align-items:center;gap:6px;border-radius:999px;padding:4px 11px;font-size:13px;font-weight:700;border:1px solid transparent}
 .counter-job-state svg{width:15px;height:15px}
-.counter-job-state.pending{background:#eef1f4;color:#4a5560;border-color:#cfd6dd}
+.counter-job-state.pending,.counter-job-state.skipped{background:#eef1f4;color:#4a5560;border-color:#cfd6dd}
 .counter-job-state.submitting{background:#e6f0fb;color:#1d4f8a;border-color:#b7d1ee}
 .counter-job-state.submitting svg{animation:counter-spin 1s linear infinite}
 .counter-job-state.submitted{background:#e4f5ec;color:#176344;border-color:#a9dcc3}

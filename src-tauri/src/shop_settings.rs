@@ -875,6 +875,7 @@ mod tests {
             db,
             who,
             SaveInput {
+                print_preferences: None,
                 order: order(),
                 reviewed_quote,
                 idempotency_key: key.into(),

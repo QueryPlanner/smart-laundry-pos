@@ -462,6 +462,7 @@ fn seed_demo_month() {
                     &db,
                     session,
                     SaveInput {
+                        print_preferences: None,
                         order,
                         idempotency_key: format!("demo-{order_key}"),
                         payment,

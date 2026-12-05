@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { AlertTriangle, CheckCircle2, Clock, Loader2, Printer, XCircle, type LucideIcon } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, Clock, Loader2, MinusCircle, Printer, XCircle, type LucideIcon } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import type { CounterJobState, CounterPiece, CounterPrintJob } from '@/lib/localFirst/counter';
 import { JOB_STATE_LABEL, unresolvedFirst } from './printJobState';
@@ -10,6 +10,7 @@ const JOB_STATE_ICON: Record<CounterJobState, LucideIcon> = {
   submitted: CheckCircle2,
   failed: XCircle,
   uncertain: AlertTriangle,
+  skipped: MinusCircle,
 };
 
 /** Colour plus an icon and words, so the state is never conveyed by colour alone. */
@@ -42,7 +43,7 @@ interface PrintProgressProps {
 /** Print state of one order, with targeted reprints. */
 export const PrintProgress = ({ orderNumber, promisedAt, jobs, pieces, selected, onSelected, reprintBusy, onReprintBill, onReprintTags, onRetry, onResume, onBack }: PrintProgressProps) => {
   const [confirming, setConfirming] = useState<string | null>(null);
-  // Only tagged pieces have a tag to reprint; plain ironing gets none.
+  // Use the saved choices so pieces skipped at checkout never appear as missing tags.
   const taggedPieces = pieces.filter(piece => piece.tagged);
   return (
     <section className="counter-panel counter-status-page">
