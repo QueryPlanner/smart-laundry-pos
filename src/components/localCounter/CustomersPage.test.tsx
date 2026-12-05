@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import React from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { CustomersPage } from './CustomersPage';
 import type { CounterAccount, CounterOrderSummary } from '@/lib/localFirst/counter';
 import type { OfficeCustomer } from '@/lib/localFirst/office';
@@ -23,6 +23,7 @@ const priya: OfficeCustomer = {
   id: 'c2', customerCode: 'C-2222', name: 'Priya Shah', phone: '9000000001', alternatePhone: null, address: null,
   customerType: 'regular', notes: null, createdAt: '2026-01-01T00:00:00Z', orderCount: 0, billedMinor: 0, lastOrderAt: null, hasDiscountRule: false,
 };
+const firstPage = Array.from({ length: 100 }, (_, index) => ({ ...priya, id: `customer-${index}`, name: `Person ${index}` }));
 const order: CounterOrderSummary = {
   id: 'o1', orderNumber: 'LA-2026-00007', customerName: 'Rahul Patil', customerPhone: '9876543210', status: 'ready_for_pickup',
   receivedAt: '2026-01-31T10:00:00.000Z', promisedAt: null, totalMinor: 25000, paidMinor: 10000, balanceMinor: 15000, pieceCount: 3,
@@ -57,7 +58,6 @@ describe('CustomersPage', () => {
     const other = screen.getByRole('button', { name: 'Priya Shah' }).closest('tr') as HTMLElement;
     expect(within(other).getByText('—')).toBeTruthy();
     expect(within(other).queryByText('Discount')).toBeNull();
-    expect(api.listOfficeCustomers).toHaveBeenCalledWith('', 0, 100);
   });
 
   it('searches as the operator types and explains empty results', async () => {
@@ -65,8 +65,8 @@ describe('CustomersPage', () => {
     setup();
     await screen.findByRole('button', { name: 'Rahul Patil' });
     fireEvent.change(screen.getByLabelText('Search customers'), { target: { value: '  zzz ' } });
-    await screen.findByText('No customer matches that search.');
-    expect(api.listOfficeCustomers).toHaveBeenLastCalledWith('zzz', 0, 100);
+    await screen.findByText('No customers match those filters.');
+    expect(api.listOfficeCustomers).toHaveBeenLastCalledWith('zzz', 0, 101, { sort: 'name', repeatOnly: false });
   });
 
   it('explains an empty customer book', async () => {
@@ -75,10 +75,55 @@ describe('CustomersPage', () => {
     await screen.findByText(/No customers yet/);
   });
 
-  it('tells the operator when the list was cut at one page', async () => {
-    api.listOfficeCustomers.mockResolvedValue(Array.from({ length: 100 }, (_, index) => ({ ...priya, id: `x${index}`, name: `Person ${index}` })));
+  it('browses past the first 100 customers and returns to page one', async () => {
+    api.listOfficeCustomers
+      .mockResolvedValueOnce([...firstPage, priya])
+      .mockResolvedValueOnce([priya])
+      .mockResolvedValueOnce([...firstPage, priya]);
     setup();
-    await screen.findByText(/Showing the first 100 customers/);
+    await screen.findByRole('button', { name: 'Person 99' });
+    expect(screen.queryByRole('button', { name: priya.name })).toBeNull();
+    expect((screen.getByRole('button', { name: 'Previous page' }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(screen.getByRole('button', { name: 'Next page' }));
+    await screen.findByRole('button', { name: priya.name });
+    expect(screen.getByText('Page 2')).toBeTruthy();
+    expect((screen.getByRole('button', { name: 'Next page' }) as HTMLButtonElement).disabled).toBe(true);
+    expect(api.listOfficeCustomers).toHaveBeenLastCalledWith('', 100, 101, { sort: 'name', repeatOnly: false });
+    fireEvent.click(screen.getByRole('button', { name: 'Previous page' }));
+    await screen.findByRole('button', { name: 'Person 99' });
+    expect(screen.getByText('Page 1')).toBeTruthy();
+  });
+
+  it.each([
+    { name: 'search', apply: () => fireEvent.change(screen.getByLabelText('Search customers'), { target: { value: ' Shah ' } }), search: 'Shah', sort: 'name', repeatOnly: false },
+    { name: 'sort', apply: () => fireEvent.change(screen.getByLabelText('Sort customers'), { target: { value: 'top' } }), search: '', sort: 'top', repeatOnly: false },
+    { name: 'most orders sort', apply: () => fireEvent.change(screen.getByLabelText('Sort customers'), { target: { value: 'mostOrders' } }), search: '', sort: 'mostOrders', repeatOnly: false },
+    { name: 'repeat filter', apply: () => fireEvent.click(screen.getByRole('checkbox', { name: 'Repeat customers only' })), search: '', sort: 'name', repeatOnly: true },
+  ])('starts at page one when the $name changes', async ({ apply, search, sort, repeatOnly }) => {
+    api.listOfficeCustomers
+      .mockResolvedValueOnce([...firstPage, priya])
+      .mockResolvedValueOnce([priya])
+      .mockResolvedValueOnce([]);
+    setup();
+    fireEvent.click(await screen.findByRole('button', { name: 'Next page' }));
+    await screen.findByRole('button', { name: priya.name });
+    apply();
+    await screen.findByText(repeatOnly || search ? 'No customers match those filters.' : /No customers yet/);
+    expect(api.listOfficeCustomers).toHaveBeenLastCalledWith(search, 0, 101, { sort, repeatOnly });
+  });
+
+  it.each(['success', 'failure'])('ignores a stale search %s after newer results are shown', async (outcome) => {
+    let finishStaleRequest: () => void;
+    api.listOfficeCustomers.mockReturnValueOnce(new Promise<OfficeCustomer[]>((resolve, reject) => {
+      finishStaleRequest = outcome === 'success' ? () => resolve([priya]) : () => reject(new Error('Old search failed'));
+    })).mockResolvedValueOnce([rahul]);
+    const { onError } = setup();
+    fireEvent.change(screen.getByLabelText('Search customers'), { target: { value: 'Rahul' } });
+    await screen.findByRole('button', { name: rahul.name });
+    await act(async () => finishStaleRequest());
+    expect(screen.getByRole('button', { name: rahul.name })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: priya.name })).toBeNull();
+    expect(onError).not.toHaveBeenCalled();
   });
 
   it('shows the customer detail and opens an order from the recent orders', async () => {
@@ -176,8 +221,14 @@ describe('CustomersPage', () => {
     expect(within(form).queryByText(/only the administrator/)).toBeNull();
   });
 
-  it('lets an administrator delete with a reason', async () => {
+  it('returns to the preceding page after an administrator deletes the last customer on a page', async () => {
+    api.listOfficeCustomers
+      .mockResolvedValueOnce([...firstPage, priya])
+      .mockResolvedValueOnce([priya])
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce(firstPage);
     const props = setup(admin);
+    fireEvent.click(await screen.findByRole('button', { name: 'Next page' }));
     const detail = await open('Priya Shah');
     fireEvent.click(within(detail).getByRole('button', { name: 'Delete' }));
     fireEvent.change(screen.getByLabelText('Reason'), { target: { value: 'Duplicate entry' } });
@@ -185,6 +236,8 @@ describe('CustomersPage', () => {
     await waitFor(() => expect(api.deleteOfficeCustomer).toHaveBeenCalledWith('c2', 'Duplicate entry'));
     await waitFor(() => expect(props.onNotice).toHaveBeenCalledWith('Customer deleted.'));
     await waitFor(() => expect(screen.queryByLabelText('Customer details')).toBeNull());
+    await screen.findByRole('button', { name: 'Person 99' });
+    expect(screen.queryByRole('button', { name: 'Next page' })).toBeNull();
   });
 
   it('warns the administrator that a customer with orders cannot be deleted, and shows a refusal', async () => {
@@ -214,10 +267,16 @@ describe('CustomersPage', () => {
     expect(screen.queryByRole('form', { name: 'Add customer' })).toBeNull();
   });
 
-  it('passes load failures to the shell', async () => {
-    api.listOfficeCustomers.mockRejectedValue(new Error('db down'));
+  it('reports a page load failure and lets the customer return to the previous page', async () => {
+    api.listOfficeCustomers
+      .mockResolvedValueOnce([...firstPage, priya])
+      .mockRejectedValueOnce(new Error('db down'))
+      .mockResolvedValueOnce([...firstPage, priya]);
     const props = setup();
+    fireEvent.click(await screen.findByRole('button', { name: 'Next page' }));
     await waitFor(() => expect(props.onError).toHaveBeenCalledWith(expect.objectContaining({ message: 'db down' })));
+    fireEvent.click(screen.getByRole('button', { name: 'Previous page' }));
+    await screen.findByRole('button', { name: 'Person 99' });
   });
 
   it('passes detail load failures to the shell', async () => {

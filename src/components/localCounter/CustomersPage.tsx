@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
-import { createOfficeCustomer, deleteOfficeCustomer, getOfficeCustomer, listOfficeCustomers, updateOfficeCustomer, type CustomerType, type OfficeCustomer, type OfficeCustomerDetail } from '@/lib/localFirst/office';
+import { createOfficeCustomer, deleteOfficeCustomer, getOfficeCustomer, listOfficeCustomers, updateOfficeCustomer, type CustomerType, type OfficeCustomer, type OfficeCustomerDetail, type OfficeCustomerSort } from '@/lib/localFirst/office';
 import { ConfirmDelete, EmptyState, FormField, PageHeader, money } from './ui';
 import { formatShopDate, orUndefined, statusLabel } from './officeFormat';
 import type { SectionProps } from './sections';
@@ -16,6 +16,9 @@ const blankForm: Form = { id: null, name: '', phone: '', alternatePhone: '', add
 /** Customers: search, add and edit, with each customer's order history. Only an administrator can delete. */
 export const CustomersPage = ({ account, onError, onNotice, onOpenOrder }: SectionProps) => {
   const [search, setSearch] = useState('');
+  const [sort, setSort] = useState<OfficeCustomerSort>('name');
+  const [repeatOnly, setRepeatOnly] = useState(false);
+  const [page, setPage] = useState(0);
   const [customers, setCustomers] = useState<OfficeCustomer[] | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [detail, setDetail] = useState<OfficeCustomerDetail | null>(null);
@@ -24,12 +27,19 @@ export const CustomersPage = ({ account, onError, onNotice, onOpenOrder }: Secti
   const [tick, setTick] = useState(0);
   const reload = () => setTick(current => current + 1);
   const isAdmin = account.role === 'admin';
+  const hasNextPage = (customers?.length ?? 0) > PAGE_SIZE;
 
   useEffect(() => {
     let live = true;
-    void listOfficeCustomers(search.trim(), 0, PAGE_SIZE).then(rows => { if (live) setCustomers(rows); }).catch(onError);
+    setCustomers(null);
+    // Fetch one extra row so Next is available only when there are more matches.
+    void listOfficeCustomers(search.trim(), page * PAGE_SIZE, PAGE_SIZE + 1, { sort, repeatOnly }).then(rows => {
+      if (!live) return;
+      if (page > 0 && rows.length === 0) setPage(page - 1);
+      else setCustomers(rows);
+    }).catch(error => { if (live) onError(error); });
     return () => { live = false; };
-  }, [search, tick, onError]);
+  }, [search, sort, repeatOnly, page, tick, onError]);
 
   useEffect(() => {
     if (!selectedId) { setDetail(null); return undefined; }
@@ -73,26 +83,41 @@ export const CustomersPage = ({ account, onError, onNotice, onOpenOrder }: Secti
     <section className="counter-page">
       <PageHeader title="Customers" subtitle="Everyone who has left laundry with you, with what they have billed." actions={<Button onClick={() => { setSelectedId(null); setForm(blankForm); }}>Add customer</Button>} />
       <div className="counter-panel counter-filters">
-        <FormField label="Search customers"><Input value={search} placeholder="Name, mobile number or customer code" maxLength={100} onChange={event => setSearch(event.target.value)} /></FormField>
+        <FormField label="Search customers"><Input value={search} placeholder="Name, mobile number or customer code" maxLength={100} onChange={event => { setSearch(event.target.value); setPage(0); }} /></FormField>
+        <FormField label="Sort customers">
+          <select value={sort} onChange={event => { setSort(event.target.value as OfficeCustomerSort); setPage(0); }}>
+            <option value="name">Name (A–Z)</option>
+            <option value="top">Top customers by amount billed</option>
+            <option value="mostOrders">Most orders</option>
+          </select>
+        </FormField>
+        <label className="counter-check">
+          <input type="checkbox" checked={repeatOnly} onChange={event => { setRepeatOnly(event.target.checked); setPage(0); }} />
+          Repeat customers only
+        </label>
       </div>
       <div className="counter-split">
         <div className="counter-panel counter-table-wrap">
-          {customers === null ? null : customers.length === 0 ? <EmptyState>{search.trim() ? 'No customer matches that search.' : 'No customers yet. They are added automatically with their first order, or add one here.'}</EmptyState> : (
-            <>
-              <table className="counter-table">
-                <thead><tr><th>Name</th><th>Mobile</th><th className="num">Orders</th><th className="num">Billed</th><th>Last order</th></tr></thead>
-                <tbody>{customers.map(customer => (
-                  <tr key={customer.id} className={customer.id === selectedId ? 'counter-row-selected' : undefined}>
-                    <td><button type="button" className="counter-link-button" onClick={() => { setForm(null); setSelectedId(customer.id); }}>{customer.name}</button>{customer.hasDiscountRule && <> <span className="counter-badge good">Discount</span></>}</td>
-                    <td>{customer.phone}</td>
-                    <td className="num">{customer.orderCount}</td>
-                    <td className="num">{money(customer.billedMinor)}</td>
-                    <td>{formatShopDate(customer.lastOrderAt)}</td>
-                  </tr>
-                ))}</tbody>
-              </table>
-              {customers.length === PAGE_SIZE && <p className="counter-table-note">Showing the first {PAGE_SIZE} customers. Search to narrow the list.</p>}
-            </>
+          {(page > 0 || hasNextPage) && (
+            <nav aria-label="Customer pages" className="counter-pager">
+              <Button variant="outline" disabled={page === 0} onClick={() => setPage(page - 1)}>Previous page</Button>
+              <span>Page {page + 1}</span>
+              <Button variant="outline" disabled={!hasNextPage} onClick={() => setPage(page + 1)}>Next page</Button>
+            </nav>
+          )}
+          {customers === null ? null : customers.length === 0 ? <EmptyState>{search.trim() || repeatOnly ? 'No customers match those filters.' : 'No customers yet. They are added automatically with their first order, or add one here.'}</EmptyState> : (
+            <table className="counter-table">
+              <thead><tr><th>Name</th><th>Mobile</th><th className="num">Orders</th><th className="num">Billed</th><th>Last order</th></tr></thead>
+              <tbody>{customers.slice(0, PAGE_SIZE).map(customer => (
+                <tr key={customer.id} className={customer.id === selectedId ? 'counter-row-selected' : undefined}>
+                  <td><button type="button" className="counter-link-button" onClick={() => { setForm(null); setSelectedId(customer.id); }}>{customer.name}</button>{customer.hasDiscountRule && <> <span className="counter-badge good">Discount</span></>}</td>
+                  <td>{customer.phone}</td>
+                  <td className="num">{customer.orderCount}</td>
+                  <td className="num">{money(customer.billedMinor)}</td>
+                  <td>{formatShopDate(customer.lastOrderAt)}</td>
+                </tr>
+              ))}</tbody>
+            </table>
           )}
         </div>
         {form && (

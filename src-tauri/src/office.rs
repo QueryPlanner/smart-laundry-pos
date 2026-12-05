@@ -245,12 +245,13 @@ pub struct CustomerDetail {
 /// Orders belonging to customer `c`: linked by id, or (older rows with no link) by phone number.
 const OWN_ORDER: &str =
     "(o.trashed_at IS NULL AND (o.customer_id=c.id OR (o.customer_id IS NULL AND o.customer_phone=c.phone)))";
+const NOT_CANCELLED: &str = "o.status<>'cancelled'";
 
 fn customer_select(filter: &str) -> String {
     format!(
         "SELECT c.id,c.customer_code,c.name,c.phone,c.alternate_phone,c.address,c.customer_type,c.notes,c.created_at,\
          (SELECT COUNT(*) FROM orders o WHERE {OWN_ORDER}) AS order_count,\
-         (SELECT COALESCE(SUM(CAST(ROUND(o.total_amount*100) AS INTEGER)),0) FROM orders o WHERE {OWN_ORDER} AND o.status<>'cancelled') AS billed_minor,\
+         (SELECT COALESCE(SUM(CAST(ROUND(o.total_amount*100) AS INTEGER)),0) FROM orders o WHERE {OWN_ORDER} AND {NOT_CANCELLED}) AS billed_minor,\
          (SELECT MAX(o.received_at) FROM orders o WHERE {OWN_ORDER}) AS last_order_at,\
          EXISTS(SELECT 1 FROM counter_discounts d WHERE d.customer_id=c.id) AS has_discount_rule \
          FROM customers c {filter}"
@@ -287,15 +288,34 @@ async fn customer_in(
     row.as_ref().map(customer_row).transpose()
 }
 
-pub async fn list_customers(
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum CustomerSort {
+    #[default]
+    Name,
+    Top,
+    MostOrders,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CustomerListFilter {
+    sort: CustomerSort,
+    repeat_only: bool,
+}
+
+async fn list_customers(
     db: &DatabaseState,
     session: &CounterSession,
     search: &str,
     offset: u32,
     limit: u32,
+    filter: CustomerListFilter,
 ) -> Result<Vec<CustomerRow>, String> {
     require_actor(session)?;
-    let (offset, limit) = page(offset, limit, MAX_PAGE)?;
+    if !(1..=MAX_PAGE).contains(&limit) {
+        return Err("The requested page is out of range.".into());
+    }
     let query = search.trim();
     if query.chars().count() > 100 {
         return Err("Keep the search to 100 characters or fewer.".into());
@@ -312,17 +332,27 @@ pub async fn list_customers(
     } else {
         text.clone()
     };
-    let sql = customer_select(
-        "WHERE ?1='' OR c.name LIKE ?2 ESCAPE '\\' OR c.customer_code LIKE ?2 ESCAPE '\\' \
-         OR c.phone LIKE ?3 ESCAPE '\\' OR c.alternate_phone LIKE ?3 ESCAPE '\\' \
-         ORDER BY c.name COLLATE NOCASE,c.created_at LIMIT ?4 OFFSET ?5",
-    );
+    let ranking = match filter.sort {
+        CustomerSort::Name => String::new(),
+        CustomerSort::Top => "billed_minor DESC, ".to_string(),
+        CustomerSort::MostOrders => {
+            format!("(SELECT COUNT(*) FROM orders o WHERE {OWN_ORDER} AND {NOT_CANCELLED}) DESC, ")
+        }
+    };
+    // The second qualifying order is enough to identify a repeat customer.
+    let sql = customer_select(&format!(
+        "WHERE (?1='' OR c.name LIKE ?2 ESCAPE '\\' OR c.customer_code LIKE ?2 ESCAPE '\\' \
+         OR c.phone LIKE ?3 ESCAPE '\\' OR c.alternate_phone LIKE ?3 ESCAPE '\\') \
+         AND (?6=0 OR EXISTS(SELECT 1 FROM orders o WHERE {OWN_ORDER} AND {NOT_CANCELLED} LIMIT 1 OFFSET 1)) \
+         ORDER BY {ranking}c.name COLLATE NOCASE,c.created_at,c.id LIMIT ?4 OFFSET ?5",
+    ));
     let rows = sqlx::query(&sql)
         .bind(query)
         .bind(text)
         .bind(phone)
-        .bind(limit)
-        .bind(offset)
+        .bind(i64::from(limit))
+        .bind(i64::from(offset))
+        .bind(filter.repeat_only)
         .fetch_all(db.writer_pool()?)
         .await
         .map_err(db_err)?;
@@ -1307,8 +1337,17 @@ pub async fn counter_list_customers(
     search: String,
     offset: u32,
     limit: u32,
+    filter: Option<CustomerListFilter>,
 ) -> Result<Vec<CustomerRow>, String> {
-    list_customers(&state, &session, &search, offset, limit).await
+    list_customers(
+        &state,
+        &session,
+        &search,
+        offset,
+        limit,
+        filter.unwrap_or_default(),
+    )
+    .await
 }
 #[tauri::command]
 pub async fn counter_get_customer(
@@ -1659,7 +1698,7 @@ mod office_tests {
                 assert_eq!(txn_by, *who);
             }
             assert_eq!(
-                list_customers(&f.db, &f.staff, "", 0, 50)
+                list_customers(&f.db, &f.staff, "", 0, 50, Default::default())
                     .await
                     .unwrap()
                     .len(),
@@ -1744,7 +1783,7 @@ mod office_tests {
             let f = fixture().await;
             let out = CounterSession::default();
             let login_first = "Log in before";
-            assert!(list_customers(&f.db, &out, "", 0, 10)
+            assert!(list_customers(&f.db, &out, "", 0, 10, Default::default())
                 .await
                 .unwrap_err()
                 .contains(login_first));
@@ -2084,7 +2123,9 @@ mod office_tests {
             )
             .await;
 
-            let all = list_customers(&f.db, &f.staff, "", 0, 50).await.unwrap();
+            let all = list_customers(&f.db, &f.staff, "", 0, 50, Default::default())
+                .await
+                .unwrap();
             assert_eq!(
                 all.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
                 ["Priya Shah", "Rahul Patil", "Zed 100% _x"]
@@ -2109,7 +2150,7 @@ mod office_tests {
                 |rows: Vec<CustomerRow>| rows.into_iter().map(|c| c.name).collect::<Vec<_>>();
             assert_eq!(
                 names(
-                    list_customers(&f.db, &f.staff, "rahul", 0, 50)
+                    list_customers(&f.db, &f.staff, "rahul", 0, 50, Default::default())
                         .await
                         .unwrap()
                 ),
@@ -2117,7 +2158,7 @@ mod office_tests {
             );
             assert_eq!(
                 names(
-                    list_customers(&f.db, &f.staff, "  SHAH ", 0, 50)
+                    list_customers(&f.db, &f.staff, "  SHAH ", 0, 50, Default::default())
                         .await
                         .unwrap()
                 ),
@@ -2125,7 +2166,37 @@ mod office_tests {
             );
             assert_eq!(
                 names(
-                    list_customers(&f.db, &f.staff, &rahul.customer_code, 0, 50)
+                    list_customers(
+                        &f.db,
+                        &f.staff,
+                        &rahul.customer_code,
+                        0,
+                        50,
+                        Default::default()
+                    )
+                    .await
+                    .unwrap()
+                ),
+                ["Rahul Patil"]
+            );
+            assert_eq!(
+                names(
+                    list_customers(
+                        &f.db,
+                        &f.staff,
+                        "+91 98765 43210",
+                        0,
+                        50,
+                        Default::default()
+                    )
+                    .await
+                    .unwrap()
+                ),
+                ["Rahul Patil"]
+            );
+            assert_eq!(
+                names(
+                    list_customers(&f.db, &f.staff, "98765", 0, 50, Default::default())
                         .await
                         .unwrap()
                 ),
@@ -2133,23 +2204,7 @@ mod office_tests {
             );
             assert_eq!(
                 names(
-                    list_customers(&f.db, &f.staff, "+91 98765 43210", 0, 50)
-                        .await
-                        .unwrap()
-                ),
-                ["Rahul Patil"]
-            );
-            assert_eq!(
-                names(
-                    list_customers(&f.db, &f.staff, "98765", 0, 50)
-                        .await
-                        .unwrap()
-                ),
-                ["Rahul Patil"]
-            );
-            assert_eq!(
-                names(
-                    list_customers(&f.db, &f.staff, "100%", 0, 50)
+                    list_customers(&f.db, &f.staff, "100%", 0, 50, Default::default())
                         .await
                         .unwrap()
                 ),
@@ -2157,29 +2212,184 @@ mod office_tests {
                 "LIKE wildcards are literal"
             );
             assert!(
-                list_customers(&f.db, &f.staff, "%", 0, 50)
+                list_customers(&f.db, &f.staff, "%", 0, 50, Default::default())
                     .await
                     .unwrap()
                     .len()
                     == 1,
                 "a bare % matches only a literal percent sign"
             );
-            assert!(list_customers(&f.db, &f.staff, "nobody", 0, 50)
-                .await
-                .unwrap()
-                .is_empty());
+            assert!(
+                list_customers(&f.db, &f.staff, "nobody", 0, 50, Default::default())
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
             assert_eq!(
-                list_customers(&f.db, &f.staff, "", 1, 1).await.unwrap()[0].name,
+                list_customers(&f.db, &f.staff, "", 1, 1, Default::default())
+                    .await
+                    .unwrap()[0]
+                    .name,
                 "Rahul Patil"
             );
-            assert!(list_customers(&f.db, &f.staff, "", 0, 0).await.is_err());
-            assert!(list_customers(&f.db, &f.staff, "", 0, 201).await.is_err());
-            assert!(list_customers(&f.db, &f.staff, "", 100_001, 10)
+            assert!(
+                list_customers(&f.db, &f.staff, "", 0, 0, Default::default())
+                    .await
+                    .is_err()
+            );
+            assert!(
+                list_customers(&f.db, &f.staff, "", 0, 201, Default::default())
+                    .await
+                    .is_err()
+            );
+            assert!(
+                list_customers(&f.db, &f.staff, "", 100_001, 10, Default::default())
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(
+                list_customers(&f.db, &f.staff, &"x".repeat(101), 0, 10, Default::default())
+                    .await
+                    .is_err()
+            );
+        });
+    }
+
+    #[test]
+    fn customer_ranking_filters_the_whole_book_before_paging() {
+        run(async {
+            let f = fixture().await;
+            let at = "2026-01-02T10:00:00.000Z";
+            let ready = "ready";
+            type OrderSample = (f64, &'static str, bool);
+            let examples: [(_, _, _, &[OrderSample]); 6] = [
+                (
+                    "tie-z",
+                    "Asha Shah",
+                    "9000000001",
+                    &[(100.0, ready, false); 2],
+                ),
+                (
+                    "tie-a",
+                    "asha shah",
+                    "9000000002",
+                    &[(100.0, ready, false); 2],
+                ),
+                ("zoe", "Zoe Shah", "9000000003", &[(200.0, ready, false); 2]),
+                (
+                    "zara",
+                    "Zara Shah",
+                    "9000000006",
+                    &[(10.0, ready, false); 3],
+                ),
+                (
+                    "mira",
+                    "Mira Neal",
+                    "9000000004",
+                    &[(350.0, ready, false); 2],
+                ),
+                (
+                    "blair",
+                    "Blair Shah",
+                    "9000000005",
+                    &[
+                        (900.0, ready, false),
+                        (1100.0, "cancelled", false),
+                        (1200.0, ready, true),
+                    ],
+                ),
+            ];
+            for (id, name, phone, orders) in examples {
+                let created = create_customer(&f.db, &f.staff, customer(name, phone))
+                    .await
+                    .unwrap();
+                sqlx::query("UPDATE customers SET id=?,created_at=? WHERE id=?")
+                    .bind(id)
+                    .bind(at)
+                    .bind(created.id)
+                    .execute(f.db.writer_pool().unwrap())
+                    .await
+                    .unwrap();
+                for (index, &(total, status, trashed)) in orders.iter().enumerate() {
+                    let order_id = insert_order(
+                        &f.db,
+                        &format!("{id}-{index}"),
+                        Some(id),
+                        phone,
+                        status,
+                        total,
+                        &f.staff_id,
+                        at,
+                    )
+                    .await;
+                    if trashed {
+                        sqlx::query("UPDATE orders SET trashed_at=? WHERE id=?")
+                            .bind(at)
+                            .bind(order_id)
+                            .execute(f.db.writer_pool().unwrap())
+                            .await
+                            .unwrap();
+                    }
+                }
+            }
+            let top = list_customers(
+                &f.db,
+                &f.staff,
+                "",
+                0,
+                2,
+                CustomerListFilter {
+                    sort: CustomerSort::Top,
+                    repeat_only: false,
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(top[0].id, "blair");
+            assert_eq!(
+                top[0].order_count, 2,
+                "the visible count includes cancelled orders"
+            );
+            assert_eq!(top[0].billed_minor, 90_000);
+            assert_eq!(top[1].id, "mira");
+            for (offset, expected) in [(0, "zoe"), (1, "tie-a"), (2, "tie-z"), (3, "zara")] {
+                let page = list_customers(
+                    &f.db,
+                    &f.staff,
+                    "shah",
+                    offset,
+                    1,
+                    CustomerListFilter {
+                        sort: CustomerSort::Top,
+                        repeat_only: true,
+                    },
+                )
                 .await
-                .is_err());
-            assert!(list_customers(&f.db, &f.staff, &"x".repeat(101), 0, 10)
-                .await
-                .is_err());
+                .unwrap();
+                assert_eq!(page.len(), 1);
+                assert_eq!(page[0].id, expected);
+            }
+            let by_frequency = list_customers(
+                &f.db,
+                &f.staff,
+                "shah",
+                0,
+                10,
+                CustomerListFilter {
+                    sort: CustomerSort::MostOrders,
+                    repeat_only: false,
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                by_frequency
+                    .iter()
+                    .map(|c| c.id.as_str())
+                    .collect::<Vec<_>>(),
+                ["zara", "tie-a", "tie-z", "zoe", "blair"]
+            );
         });
     }
 
@@ -3337,7 +3547,7 @@ mod office_tests {
                 .unwrap_err()
                 .contains(staged));
             assert_eq!(
-                list_customers(&f.db, &f.staff, "", 0, 10)
+                list_customers(&f.db, &f.staff, "", 0, 10, Default::default())
                     .await
                     .unwrap()
                     .len(),
