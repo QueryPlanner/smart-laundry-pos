@@ -17,8 +17,8 @@ const machine = { name: 'Washer', machineType: 'Washer' };
 
 /** [wrapper, call, native command, exact arguments]. Every exported wrapper appears once. */
 const table: Array<[string, () => Promise<unknown>, string, Record<string, unknown> | undefined]> = [
-  ['listOfficeCustomers', () => office.listOfficeCustomers('rah', 5, 10), 'counter_list_customers', { search: 'rah', offset: 5, limit: 10 }],
-  ['listOfficeCustomers defaults', () => office.listOfficeCustomers(), 'counter_list_customers', { search: '', offset: 0, limit: 50 }],
+  ['listOfficeCustomers', () => office.listOfficeCustomers('rah', 5, 10, { sort: 'top', repeatOnly: true }), 'counter_list_customers', { search: 'rah', offset: 5, limit: 10, filter: { sort: 'top', repeatOnly: true } }],
+  ['listOfficeCustomers defaults', () => office.listOfficeCustomers(), 'counter_list_customers', { search: '', offset: 0, limit: 50, filter: {} }],
   ['getOfficeCustomer', () => office.getOfficeCustomer('c'), 'counter_get_customer', { customerId: 'c' }],
   ['createOfficeCustomer', () => office.createOfficeCustomer(customer), 'counter_create_customer', { input: customer }],
   ['updateOfficeCustomer', () => office.updateOfficeCustomer('c', customer), 'counter_update_customer', { customerId: 'c', input: customer }],

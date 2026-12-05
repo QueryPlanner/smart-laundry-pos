@@ -33,6 +33,8 @@ export interface OfficeCustomer {
   hasDiscountRule: boolean;
 }
 export interface OfficeCustomerDetail { customer: OfficeCustomer; recentOrders: CounterOrderSummary[] }
+export type OfficeCustomerSort = 'name' | 'top' | 'mostOrders';
+export interface OfficeCustomerFilter { sort?: OfficeCustomerSort; repeatOnly?: boolean }
 
 export interface OfficeExpenseFilter {
   /** First day included, `YYYY-MM-DD` in shop time. */
@@ -77,8 +79,8 @@ export interface OfficeMachine {
   maintenanceDue: boolean;
 }
 
-export const listOfficeCustomers = (search = '', offset = 0, limit = 50): Promise<OfficeCustomer[]> =>
-  call('counter_list_customers', { search, offset, limit });
+export const listOfficeCustomers = (search = '', offset = 0, limit = 50, filter: OfficeCustomerFilter = {}): Promise<OfficeCustomer[]> =>
+  call('counter_list_customers', { search, offset, limit, filter });
 export const getOfficeCustomer = (customerId: string): Promise<OfficeCustomerDetail | null> =>
   call('counter_get_customer', { customerId });
 export const createOfficeCustomer = (input: OfficeCustomerFields): Promise<OfficeCustomer> =>
