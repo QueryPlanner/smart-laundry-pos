@@ -14,7 +14,7 @@ export type CounterRole = 'admin' | 'staff';
 /** The built-in services, plus `custom_<id>` for those the administrator adds. */
 export type CounterServiceKey = 'wash' | 'iron' | 'wash_iron' | 'dry_clean' | 'wash_only' | `custom_${string}`;
 export type CounterJobKind = 'bill' | 'tags';
-export type CounterJobState = 'pending' | 'submitting' | 'submitted' | 'failed' | 'uncertain';
+export type CounterJobState = 'pending' | 'submitting' | 'submitted' | 'failed' | 'uncertain' | 'skipped';
 export type CounterPaymentMethod = 'cash' | 'upi' | 'card' | 'bank_transfer' | 'other';
 export type CounterPaymentStatus = 'unpaid' | 'partially_paid' | 'paid' | 'overpaid';
 export type CounterPaymentKind = 'advance' | 'settlement';
@@ -68,6 +68,8 @@ export interface CounterSaveInput extends CounterOrderInput {
   idempotencyKey: string;
   /** An advance: `0 < amountMinor <= totalMinor`. Omit when nothing is received at save time. */
   payment?: { amountMinor: number; method: CounterPaymentMethod; reference?: string };
+  /** Checkout choices. Each tag override applies to the entire garment and service line. */
+  printPreferences?: { printBill: boolean; tags: { garmentId: string; serviceId: string; tagged: boolean }[] };
 }
 export interface CounterPiece {
   id: string; shortId: string; garmentId: string; garment: string; service: string;

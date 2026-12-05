@@ -71,6 +71,8 @@ const openPrintProgress = async () => {
 };
 const saveButton = () => screen.getByRole('button', { name: 'Save & Print' }) as HTMLButtonElement;
 const saveNow = () => fireEvent.click(screen.getByRole('button', { name: 'Save & Print' }));
+const printBillChoice = () => screen.getByRole('checkbox', { name: 'Print customer bill' }) as HTMLInputElement;
+const tagChoice = (service: string) => screen.getByRole('checkbox', { name: `Print tags for Shirt · ${service}` }) as HTMLInputElement;
 const startOrder = async () => {
   fireEvent.change(screen.getByLabelText('Name'), { target: { value: 'Rita Joshi' } });
   fireEvent.click(screen.getByRole('button', { name: 'Add Shirt Wash' }));
@@ -413,6 +415,7 @@ describe('taking and saving an order', () => {
     saveNow();
     await waitFor(() => expect(api.saveCounterOrder).toHaveBeenCalledTimes(1));
     expect(api.saveCounterOrder.mock.calls[0][0]).not.toHaveProperty('payment');
+    expect(api.saveCounterOrder.mock.calls[0][0]).not.toHaveProperty('printPreferences');
   });
 
   it('saves the selected customer and the address typed at the counter', async () => {
@@ -440,6 +443,81 @@ describe('taking and saving an order', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Add Shirt Wash' }));
     await waitFor(() => expect((screen.getByRole('button', { name: 'Save & Print' }) as HTMLButtonElement).disabled).toBe(false));
     expect(screen.queryByRole('alert')).toBeNull();
+  });
+});
+
+describe('checkout print choices', () => {
+  it('defaults to tags for wash and none for ironing, and saves the individual overrides without requoting', async () => {
+    api.getCounterCatalogue.mockResolvedValue({
+      ...catalogue,
+      services: [...catalogue.services, { id: 'ironing-service', key: 'iron', name: 'Iron', active: true }],
+      rates: [...catalogue.rates, { garmentId: 'shirt', serviceId: 'ironing-service', priceMinor: 1000, configured: true, available: true, version: 1 }],
+    });
+    await signIn();
+    await startOrder();
+    fireEvent.click(screen.getByRole('button', { name: 'Add Shirt Iron' }));
+    await waitFor(() => expect(saveButton().disabled).toBe(false));
+    const quoted = api.quoteCounterOrder.mock.calls.length;
+
+    expect(printBillChoice().checked).toBe(true);
+    expect(tagChoice('Wash').checked).toBe(true);
+    expect(tagChoice('Iron').checked).toBe(false);
+    fireEvent.click(printBillChoice());
+    fireEvent.click(tagChoice('Wash'));
+    expect(screen.getByRole('button', { name: 'Save order' })).toBeTruthy();
+    fireEvent.click(tagChoice('Iron'));
+    expect(saveButton().disabled).toBe(false);
+
+    saveNow();
+    await screen.findByText(/Order SL-1 saved/);
+    expect(api.quoteCounterOrder).toHaveBeenCalledTimes(quoted);
+    expect(api.saveCounterOrder.mock.calls[0][0].printPreferences).toEqual({
+      printBill: false,
+      tags: [
+        { garmentId: 'shirt', serviceId: 'ironing-service', tagged: true },
+        { garmentId: 'shirt', serviceId: 'wash', tagged: false },
+      ],
+    });
+  });
+
+  it('can save without any printed output and offers a deliberate print of the saved bill', async () => {
+    await signIn();
+    await startOrder();
+    const skippedBill = job('bill', 'skipped');
+    api.saveCounterOrder.mockResolvedValue(savedOrder({ printJobs: [skippedBill], pieces: pieces.map(piece => ({ ...piece, tagged: false })) }));
+    api.dispatchPrintJobs.mockResolvedValue([skippedBill]);
+    fireEvent.click(printBillChoice());
+    fireEvent.click(tagChoice('Wash'));
+    fireEvent.click(screen.getByRole('button', { name: 'Save order' }));
+    await screen.findByText('Skipped at checkout');
+    expect(screen.queryByRole('button', { name: /Resume|Retry/ })).toBeNull();
+    expect(screen.getByText('No tags needed for this order.')).toBeTruthy();
+
+    const billReprint = { ...job('bill'), id: 'bill-reprint' };
+    api.reprintCounterOutput.mockResolvedValue(billReprint);
+    api.dispatchPrintJob.mockResolvedValue({ ...billReprint, state: 'submitted' });
+    fireEvent.click(screen.getByRole('button', { name: 'Reprint customer bill' }));
+    await screen.findByText('Bill SL-1 sent to the printer.');
+    expect(api.dispatchPrintJob).toHaveBeenCalledWith('bill-reprint');
+    nav('New order');
+    await startOrder();
+    expect(printBillChoice().checked).toBe(true);
+    expect(tagChoice('Wash').checked).toBe(true);
+  });
+
+  it('restores the service default when a line is re-added or its checkbox is switched back', async () => {
+    await signIn();
+    await startOrder();
+    fireEvent.click(tagChoice('Wash'));
+    fireEvent.click(screen.getByRole('button', { name: 'Remove Shirt' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Add Shirt Wash' }));
+    expect(tagChoice('Wash').checked).toBe(true);
+    fireEvent.click(tagChoice('Wash'));
+    fireEvent.click(tagChoice('Wash'));
+    await waitFor(() => expect(saveButton().disabled).toBe(false));
+    saveNow();
+    await screen.findByText(/Order SL-1 saved/);
+    expect(api.saveCounterOrder.mock.calls[0][0]).not.toHaveProperty('printPreferences');
   });
 });
 
@@ -680,16 +758,21 @@ describe('protecting an order that is being taken', () => {
   it('keeps the draft while other pages are open, until it is cleared', async () => {
     await signIn();
     await startOrder();
+    fireEvent.click(printBillChoice());
+    fireEvent.click(tagChoice('Wash'));
     nav('Orders / Pickup');
     expect(dialog()).toBeNull();
     nav('Print queue');
     nav('New order');
     expect((screen.getByLabelText('Name') as HTMLInputElement).value).toBe('Rita Joshi');
     expect(screen.getByLabelText('1 added').textContent).toBe('×1');
+    expect(printBillChoice().checked).toBe(false);
+    expect(tagChoice('Wash').checked).toBe(false);
     fireEvent.click(screen.getByRole('button', { name: 'Clear order' }));
     fireEvent.click(screen.getByRole('button', { name: 'Yes, clear it' }));
     expect((screen.getByLabelText('Name') as HTMLInputElement).value).toBe('');
     expect(screen.getByText('Tap a service on a garment to add it.')).toBeTruthy();
+    expect(printBillChoice().checked).toBe(true);
   });
 
   it('starts the next order blank once one is saved', async () => {
@@ -729,7 +812,7 @@ describe('protecting an order that is being taken', () => {
     api.saveCounterOrder.mockReturnValue(new Promise<CounterSavedOrder>(resolve => { finish = resolve; }));
     fireEvent.click(screen.getByRole('button', { name: 'Save & Print' }));
     await waitFor(() => expect(screen.getByLabelText('Name').closest('fieldset')!.disabled).toBe(true));
-    for (const control of [screen.getByLabelText('Name'), screen.getByLabelText('Mobile number'), screen.getByRole('button', { name: 'Add Shirt Wash' }), screen.getByLabelText('Shirt summary quantity'), screen.getByRole('button', { name: 'Remove Shirt' })]) {
+    for (const control of [screen.getByLabelText('Name'), screen.getByLabelText('Mobile number'), screen.getByRole('button', { name: 'Add Shirt Wash' }), screen.getByLabelText('Shirt summary quantity'), screen.getByRole('button', { name: 'Remove Shirt' }), printBillChoice(), tagChoice('Wash')]) {
       expect(control.matches(':disabled'), control.outerHTML).toBe(true);
     }
     finish(savedOrder({ status: 'received', paidMinor: 2000, balanceMinor: 0, totalMinor: 2000 }));
@@ -920,12 +1003,15 @@ describe('print progress and the print queue', () => {
   it('lists jobs that still need attention before finished ones in the queue', async () => {
     await signIn();
     api.listPrintJobs.mockResolvedValue([
-      { ...job('bill', 'submitted'), id: 'done' }, { ...job('tags', 'failed'), id: 'broken' }, { ...job('bill', 'uncertain'), id: 'maybe' },
+      { ...job('bill', 'submitted'), id: 'done' }, { ...job('bill', 'skipped'), id: 'skip' },
+      { ...job('tags', 'failed'), id: 'broken' }, { ...job('bill', 'uncertain'), id: 'maybe' },
     ]);
     nav('Print queue');
     await screen.findByText('Sent to printer');
     const cards = Array.from(document.querySelectorAll('article.counter-job')).map(card => card.querySelector('.counter-job-state')?.textContent);
-    expect(cards).toEqual(['Failed', 'Check the printer', 'Sent to printer']);
+    expect(cards).toEqual(['Failed', 'Check the printer', 'Sent to printer', 'Skipped at checkout']);
+    const skipped = screen.getByText('Skipped at checkout').closest('article')!;
+    expect(within(skipped).queryByRole('button', { name: /Resume|Retry/ })).toBeNull();
   });
 
   it('explains how to avoid duplicate tags when an uncertain tag job is reviewed, on the order page and in the queue', async () => {

@@ -92,6 +92,8 @@ export const CounterApp = () => {
   const [lines, setLines] = useState<Record<string, number>>({});
   /** Prices typed for this bill only, in paise per piece, keyed like `lines`. Any signed-in user may set one. */
   const [priceOverrides, setPriceOverrides] = useState<Record<string, number>>({});
+  const [printBill, setPrintBill] = useState(true);
+  const [tagOverrides, setTagOverrides] = useState<Record<string, boolean>>({});
   const [customer, setCustomer] = useState<CustomerDraft>(blankCustomer);
   const [quote, setQuote] = useState<CounterQuote | null>(null);
   const [quoteRefresh, setQuoteRefresh] = useState(0);
@@ -170,16 +172,26 @@ export const CounterApp = () => {
     const key = `${garmentId}|${treatment}`;
     return { ...current, [key]: (current[key] || 0) + 1 };
   });
-  const setQuantity = (garmentId: string, quantity: number, treatment: string) => setLines(current => {
-    const key = `${garmentId}|${treatment}`; const next = { ...current };
-    if (quantity > 0 && Number.isInteger(quantity)) next[key] = quantity;
-    else { delete next[key]; setPriceOverrides(prices => { const rest = { ...prices }; delete rest[key]; return rest; }); }
-    return next;
-  });
+  const setQuantity = (garmentId: string, quantity: number, treatment: string) => {
+    const key = `${garmentId}|${treatment}`;
+    if (quantity > 0 && Number.isInteger(quantity)) {
+      setLines(current => ({ ...current, [key]: quantity }));
+      return;
+    }
+    setLines(current => { const rest = { ...current }; delete rest[key]; return rest; });
+    setLinePrice(garmentId, treatment, undefined);
+    setLineTag(garmentId, treatment, undefined);
+  };
   /** `undefined` goes back to the rate-card price. */
   const setLinePrice = (garmentId: string, treatment: string, priceMinor: number | undefined) => setPriceOverrides(current => {
     const key = `${garmentId}|${treatment}`; const next = { ...current };
     if (priceMinor === undefined) delete next[key]; else next[key] = priceMinor;
+    return next;
+  });
+  const setLineTag = (garmentId: string, serviceId: string, tagged: boolean | undefined) => setTagOverrides(current => {
+    const key = `${garmentId}|${serviceId}`;
+    const next = { ...current };
+    if (tagged === undefined) delete next[key]; else next[key] = tagged;
     return next;
   });
   const signIn = async (id: string, pin: string) => {
@@ -197,6 +209,7 @@ export const CounterApp = () => {
   };
   const clearDraft = () => {
     setCustomer(blankCustomer); setLines({}); setPriceOverrides({}); setDiscount('');
+    setPrintBill(true); setTagOverrides({});
     setQuote(null); setQuoteError(''); reviewedQuote.current = null;
     setReprintBusy(false); resetOrderScopedState();
     idempotencyKey.current = crypto.randomUUID(); saveAttempted.current = false;
@@ -211,15 +224,24 @@ export const CounterApp = () => {
     // The Save button is only enabled with a quote for exactly this draft, and the native save
     // rejects any quote that does not match the order, so a stale quote can never be charged.
     const quoteToSave = reviewedQuote.current as CounterQuote;
+    const tags = Object.keys(tagOverrides).sort().map(key => {
+      const [garmentId, serviceId] = key.split('|');
+      return { garmentId, serviceId, tagged: tagOverrides[key] };
+    });
     saveAttempted.current = true;
     setBusy(true); setError(''); setNotice('');
     try {
-      const result = await saveCounterOrder({ ...orderInput, reviewedQuote: quoteToSave, idempotencyKey: idempotencyKey.current });
+      const result = await saveCounterOrder({
+        ...orderInput,
+        reviewedQuote: quoteToSave,
+        idempotencyKey: idempotencyKey.current,
+        ...(printBill && tags.length === 0 ? {} : { printPreferences: { printBill, tags } }),
+      });
       setSaved(result); clearDraft(); navigate('prints');
       try {
         const dispatched = await dispatchPrintJobs(result.orderId);
         setJobs(dispatched);
-        setNotice(`Order ${result.orderNumber} saved. Current bill and tag queue states are shown below.`);
+        setNotice(`Order ${result.orderNumber} saved. Print status is shown below.`);
       } catch (dispatchError) {
         setJobs(result.printJobs);
         setError(`Order ${result.orderNumber} is saved, but print dispatch failed: ${problem(dispatchError)}. Use the print queue to review or retry each output.`);
@@ -389,7 +411,22 @@ export const CounterApp = () => {
     {quoteError && <p className="counter-error" role="alert">{quoteError}</p>}
     {restoreWaiting && <RestorePendingBanner />}
     {startupWarning && <p className="counter-error" role="status">{startupWarning}</p>}
-    {page === 'order' && <fieldset className="counter-fieldset" disabled={busy}><div className="counter-layout"><main className="counter-main"><CustomerEntry customer={customer} onChange={setCustomer} search={searchCounterCustomers} /><section className="counter-panel"><GarmentGrid catalogue={catalogue} lines={lines} onAdd={addGarment} onQuantity={setQuantity} /></section></main><aside className="counter-aside"><OrderSummary catalogue={catalogue} lines={lines} quote={quote} quoteFailed={quoteError !== ''} customer={customer} discount={discount} onDiscount={changeDiscount} onRemove={(id, sid) => setQuantity(id, 0, sid)} onQuantity={setQuantity} onPrice={setLinePrice} onSave={() => void save()} onPreview={() => void previewDraft()} onClear={clearDraft} busy={busy} /></aside></div></fieldset>}
+    {page === 'order' && (
+      <fieldset className="counter-fieldset" disabled={busy}>
+        <div className="counter-layout">
+          <main className="counter-main">
+            <CustomerEntry customer={customer} onChange={setCustomer} search={searchCounterCustomers} />
+            <section className="counter-panel"><GarmentGrid catalogue={catalogue} lines={lines} onAdd={addGarment} onQuantity={setQuantity} /></section>
+          </main>
+          <aside className="counter-aside">
+            <OrderSummary catalogue={catalogue} lines={lines} quote={quote} quoteFailed={quoteError !== ''} customer={customer}
+              discount={discount} onDiscount={changeDiscount} onRemove={(id, sid) => setQuantity(id, 0, sid)} onQuantity={setQuantity}
+              onPrice={setLinePrice} printBill={printBill} onPrintBill={setPrintBill} tagOverrides={tagOverrides} onTag={setLineTag}
+              onSave={() => void save()} onPreview={() => void previewDraft()} onClear={clearDraft} busy={busy} />
+          </aside>
+        </div>
+      </fieldset>
+    )}
     {page === 'orders' && admin && <TrashRequestsPanel onError={reportError} onNotice={setNotice} onChanged={orderList.reload} />}
     {page === 'orders' && <OrdersPage query={orderList.query} onQuery={orderList.setQuery} segment={orderList.segment} onSegment={orderList.setSegment} today={orderList.today} counts={orderList.counts} results={orderList.results} loading={orderList.loading} hasMore={orderList.hasMore} onLoadMore={orderList.loadMore} isAdmin={admin} onOpen={id => void openOrder(id)} onCustomer={showCustomer} onPreviewBill={(orderId, orderNumber) => void previewSaved({ orderId, orderNumber })} onTrash={(id, number) => void trash(id, number)} onRequestTrash={(id, number, reason) => void trash(id, number, reason)} busy={busy} />}
     {page === 'detail' && saved && <OrderPage key={saved.orderId} order={saved} isAdmin={admin} catalogue={catalogue} busy={busy || reprintBusy} backLabel={origin.label} onBack={() => arrive(origin.page)} onOrder={replaceOrder} onError={reportError} onNotice={setNotice} onCustomer={showCustomer} onReprintBill={() => void reprint(saved.orderId, 'bill')} onPreviewBill={() => void previewSaved(saved)} onReprintTags={() => void reprint(saved.orderId, 'tags', saved.pieces.filter(piece => piece.tagged).map(piece => piece.shortId))} onOpenPrints={() => { void refreshJobs(saved.orderId); navigate('prints'); }} onTrash={() => void trash(saved.orderId, saved.orderNumber)} onRequestTrash={reason => void trash(saved.orderId, saved.orderNumber, reason)} />}
