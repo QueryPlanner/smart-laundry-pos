@@ -1,7 +1,7 @@
-import type { CounterOrderLine } from '../counter';
+import type { CounterOrderLine, CounterPiece } from '../counter';
 
 /**
- * Pure rules for handing an order over in parts. A customer may take some lines now and the rest later;
+ * Pure rules for handing an order over in parts. A customer may take some pieces now and the rest later;
  * any part can go unpaid except the last, which needs the whole bill paid. Money is integer paise.
  */
 
@@ -30,34 +30,51 @@ export const pickupLabel = (state: PickupState): string => PICKUP_LABELS[state];
 /** Pieces of a line still at the shop. */
 export const remaining = (line: CounterOrderLine): number => Math.max(0, line.pieceCount - line.handedOverCount);
 
-/** The lines that still have something to hand over: these start ticked on the order page. */
-export const waitingLineIds = (lines: CounterOrderLine[]): string[] =>
-  lines.filter(line => remaining(line) > 0).map(line => line.itemId);
+export type PickupQuantities = Record<string, number>;
+export type PickupMode = 'all' | 'some' | 'payment';
 
-/** How many pieces leave with the chosen lines. */
-export const piecesGoing = (lines: CounterOrderLine[], chosen: string[]): number =>
-  lines.filter(line => chosen.includes(line.itemId)).reduce((sum, line) => sum + remaining(line), 0);
+export const allQuantities = (lines: CounterOrderLine[]): PickupQuantities =>
+  Object.fromEntries(lines.map(line => [line.itemId, remaining(line)]));
 
-/** True when the chosen lines are everything still at the shop, so this hand-over completes the order. */
-export const finishesOrder = (lines: CounterOrderLine[], chosen: string[]): boolean => {
-  const going = piecesGoing(lines, chosen);
+export const chosenQuantity = (line: CounterOrderLine, quantities: PickupQuantities): number =>
+  Math.min(remaining(line), Math.max(0, quantities[line.itemId] ?? 0));
+
+export const piecesGoing = (lines: CounterOrderLine[], quantities: PickupQuantities): number =>
+  lines.reduce((sum, line) => sum + chosenQuantity(line, quantities), 0);
+
+/** True when this pickup takes everything still at the shop. */
+export const finishesOrder = (lines: CounterOrderLine[], quantities: PickupQuantities): boolean => {
+  const going = piecesGoing(lines, quantities);
   return going > 0 && going === lines.reduce((sum, line) => sum + remaining(line), 0);
 };
 
+/** Pick the earliest waiting pieces of each line. Native returns pieces in tag position order. */
+export const selectedPieceIds = (pieces: CounterPiece[], quantities: PickupQuantities): string[] => {
+  const unassigned = { ...quantities };
+  const ids: string[] = [];
+  for (const piece of pieces) {
+    const count = unassigned[piece.itemId] ?? 0;
+    if (piece.collectionMatched || count < 1) continue;
+    ids.push(piece.id);
+    unassigned[piece.itemId] = count - 1;
+  }
+  return ids;
+};
+
 /**
- * What the customer should pay for the chosen lines: their share of the bill (any discount is spread
- * over the lines in proportion), never more than the balance. The last hand-over asks for the whole balance.
+ * Suggest the selected garments' share of the discounted bill, capped at the outstanding balance.
+ * The last hand-over asks for the whole balance.
  */
 export const suggestedPaymentMinor = (
   order: { totalMinor: number; balanceMinor: number; lines: CounterOrderLine[] },
-  chosen: string[],
+  quantities: PickupQuantities,
 ): number => {
-  if (order.balanceMinor <= 0 || chosen.length === 0) return 0;
-  if (finishesOrder(order.lines, chosen)) return order.balanceMinor;
+  if (order.balanceMinor <= 0) return 0;
+  if (finishesOrder(order.lines, quantities)) return order.balanceMinor;
   const subtotal = order.lines.reduce((sum, line) => sum + line.lineTotalMinor, 0);
   if (subtotal === 0) return 0;
   const chosenValue = order.lines
-    .filter(line => chosen.includes(line.itemId) && line.pieceCount > 0)
-    .reduce((sum, line) => sum + (line.lineTotalMinor * remaining(line)) / line.pieceCount, 0);
+    .filter(line => line.pieceCount > 0)
+    .reduce((sum, line) => sum + (line.lineTotalMinor * chosenQuantity(line, quantities)) / line.pieceCount, 0);
   return Math.min(order.balanceMinor, Math.round((chosenValue * order.totalMinor) / subtotal));
 };
