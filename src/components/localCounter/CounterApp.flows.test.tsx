@@ -12,7 +12,7 @@ const api = vi.hoisted(() => ({
   listCounterStaff: vi.fn(), listPrintJobs: vi.fn(), lockCounter: vi.fn(), loginCounter: vi.fn(), matchOrderPieces: vi.fn(), quoteCounterOrder: vi.fn(),
   recordCounterPayment: vi.fn(), recordCounterSplitPayment: vi.fn(), reprintCounterOutput: vi.fn(), resetCounterStaffPin: vi.fn(), retryPrintJob: vi.fn(), saveCounterOrder: vi.fn(),
   searchCounterCustomers: vi.fn(), searchCounterOrders: vi.fn(), saveCounterRateCard: vi.fn(), setCounterStaffActive: vi.fn(), setPrinterProfiles: vi.fn(),
-  setupCounterAdmin: vi.fn(), updateCounterOrderStatus: vi.fn(), handOverCounterItems: vi.fn(), trashCounterOrder: vi.fn(), requestCounterOrderTrash: vi.fn(),
+  setupCounterAdmin: vi.fn(), updateCounterOrderStatus: vi.fn(), handOverCounterPieces: vi.fn(), trashCounterOrder: vi.fn(), requestCounterOrderTrash: vi.fn(),
 }));
 vi.mock('@/lib/localFirst/counter', () => api);
 
@@ -31,6 +31,11 @@ const job = (kind: 'bill' | 'tags', state: CounterPrintJob['state'] = 'pending',
 const pieces: CounterPiece[] = [
   { id: 'p-1', itemId: 'i-1', shortId: '2600001-1', garmentId: 'shirt', garment: 'Shirt', service: 'Wash + Iron', position: 1, total: 2, matched: false, packingMatched: false, collectionMatched: false, tagged: true },
   { id: 'p-2', itemId: 'i-1', shortId: '2600001-2', garmentId: 'shirt', garment: 'Shirt', service: 'Wash + Iron', position: 2, total: 2, matched: false, packingMatched: false, collectionMatched: false, tagged: true },
+];
+const pickupPieces = [
+  ...pieces,
+  { ...pieces[0], id: 'p-3', position: 3, total: 4 },
+  { ...pieces[0], id: 'p-4', itemId: 'i-2', position: 4, total: 4 },
 ];
 const savedOrder = (over: Partial<CounterSavedOrder> = {}): CounterSavedOrder => ({ orderId: 'o-1', orderNumber: 'SL-1', customerName: 'Customer 1', customerPhone: '9876543210', receivedAt: '2026-10-15T06:00:00Z', promisedAt: '2026-10-17T11:30:00Z', status: 'ready', totalMinor: 4000, paidMinor: 0, balanceMinor: 4000, paymentStatus: 'unpaid', collectedAt: null, refundDueMinor: 0, payments: [], lines: [{ itemId: 'i-1', garment: 'Shirt', service: 'Wash', quantity: pieces.length, unitPriceMinor: 2000, lineTotalMinor: 4000, pieceCount: pieces.length, handedOverCount: 0 }], pieces, printJobs: [job('bill'), job('tags')], ...over });
 const summary = (n: number, over: Partial<CounterOrderSummary> = {}): CounterOrderSummary => ({ id: `o-${n}`, orderNumber: `SL-${n}`, customerName: `Customer ${n}`, customerPhone: '9876543210', status: 'ready', receivedAt: '2026-10-15T06:00:00Z', promisedAt: '2026-10-17T11:30:00Z', totalMinor: 4000, paidMinor: 0, balanceMinor: 4000, pieceCount: 2, paymentStatus: 'unpaid', overdue: false, untaggedCount: 0, matchReason: null, itemsText: '2 Shirt · Wash', handedOverCount: 0, ...over });
@@ -81,6 +86,8 @@ const startOrder = async () => {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  vi.stubGlobal('localStorage', jsdom.window.localStorage);
+  localStorage.clear();
   api.listCounterTrashRequests.mockResolvedValue([]);
   api.getCounterCatalogue.mockResolvedValue(catalogue);
   api.quoteCounterOrder.mockImplementation(async (input: CounterOrderInput) => quoteFor(input));
@@ -102,7 +109,10 @@ beforeEach(() => {
   api.enumeratePrinters.mockResolvedValue([]);
   api.getPrinterProfiles.mockResolvedValue(null);
 });
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+});
 
 describe('first run and sign-in', () => {
   const fillSetup = (name: string, pin: string, confirm: string) => {
@@ -1186,7 +1196,7 @@ describe('Orders / Pickup', () => {
 
   it('hands part of an order over with a payment, and the rest later', async () => {
     await signIn();
-    const twoLines = savedOrder({ status: 'received', lines: [
+    const twoLines = savedOrder({ status: 'received', pieces: pickupPieces, lines: [
       { itemId: 'i-1', garment: 'Shirt', service: 'Iron', quantity: 3, unitPriceMinor: 1000, lineTotalMinor: 3000, pieceCount: 3, handedOverCount: 0 },
       { itemId: 'i-2', garment: 'Saree', service: 'Dry Clean', quantity: 1, unitPriceMinor: 1000, lineTotalMinor: 1000, pieceCount: 1, handedOverCount: 0 },
     ] });
@@ -1194,18 +1204,22 @@ describe('Orders / Pickup', () => {
     await openOrdersAndFirstOrder();
     const paid = { ...twoLines, paidMinor: 3000, balanceMinor: 1000 };
     api.recordCounterPayment.mockResolvedValue(paid);
-    api.handOverCounterItems.mockResolvedValue({ ...paid, lines: [{ ...twoLines.lines[0], handedOverCount: 3 }, twoLines.lines[1]] });
-    fireEvent.click(screen.getByRole('checkbox', { name: 'Hand over 1 × Saree · Dry Clean' }));
+    api.handOverCounterPieces.mockResolvedValue({
+      ...paid, lines: [{ ...twoLines.lines[0], handedOverCount: 3 }, twoLines.lines[1]],
+      pieces: pickupPieces.map(piece => ({ ...piece, collectionMatched: piece.itemId === 'i-1' })),
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Collect some' }));
+    for (let count = 0; count < 3; count += 1) fireEvent.click(screen.getByRole('button', { name: 'Collect one more Shirt · Iron' }));
     fireEvent.click(screen.getByRole('button', { name: 'Receive ₹30.00 and hand over 3 pieces' }));
     await screen.findByText('Received ₹30.00. 3 pieces handed over.');
-    expect(api.handOverCounterItems).toHaveBeenCalledWith('o-1', ['i-1']);
+    expect(api.handOverCounterPieces).toHaveBeenCalledWith('o-1', ['p-1', 'p-2', 'p-3']);
     expect(await screen.findByText('Part collected')).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Receive ₹10.00 and hand over 1 piece' })).toBeTruthy();
   });
 
   it('takes a Cash + UPI split and shows both entries in the payment history', async () => {
     await signIn();
-    const twoLines = savedOrder({ status: 'received', totalMinor: 50000, balanceMinor: 50000, lines: [
+    const twoLines = savedOrder({ status: 'received', totalMinor: 50000, balanceMinor: 50000, pieces: pickupPieces, lines: [
       { itemId: 'i-1', garment: 'Shirt', service: 'Iron', quantity: 3, unitPriceMinor: 1000, lineTotalMinor: 3000, pieceCount: 3, handedOverCount: 0 },
       { itemId: 'i-2', garment: 'Saree', service: 'Dry Clean', quantity: 1, unitPriceMinor: 1000, lineTotalMinor: 1000, pieceCount: 1, handedOverCount: 0 },
     ] });
@@ -1219,7 +1233,7 @@ describe('Orders / Pickup', () => {
       ],
     };
     api.recordCounterSplitPayment.mockResolvedValue(paid);
-    api.handOverCounterItems.mockResolvedValue({ ...paid, status: 'collected', lines: paid.lines.map(line => ({ ...line, handedOverCount: line.pieceCount })) });
+    api.handOverCounterPieces.mockResolvedValue({ ...paid, status: 'collected', lines: paid.lines.map(line => ({ ...line, handedOverCount: line.pieceCount })) });
     fireEvent.click(screen.getByRole('button', { name: 'Cash + UPI' }));
     fireEvent.change(screen.getByLabelText('Cash amount (₹)'), { target: { value: '200' } });
     fireEvent.change(screen.getByLabelText('UPI amount (₹)'), { target: { value: '300' } });

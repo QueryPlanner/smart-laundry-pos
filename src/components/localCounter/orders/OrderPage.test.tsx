@@ -5,28 +5,44 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-li
 import type { CounterOrderLine, CounterSavedOrder } from '@/lib/localFirst/counter';
 import { OrderPage, type OrderPageProps } from './OrderPage';
 
-const api = vi.hoisted(() => ({ getCounterOrder: vi.fn(), handOverCounterItems: vi.fn(), recordCounterPayment: vi.fn(), recordCounterSplitPayment: vi.fn(), quoteCounterOrder: vi.fn(), editCounterOrder: vi.fn(), voidCounterPayment: vi.fn() }));
+const api = vi.hoisted(() => ({ getCounterOrder: vi.fn(), handOverCounterPieces: vi.fn(), recordCounterPayment: vi.fn(), recordCounterSplitPayment: vi.fn(), quoteCounterOrder: vi.fn(), editCounterOrder: vi.fn(), voidCounterPayment: vi.fn() }));
 vi.mock('@/lib/localFirst/counter', () => api);
 
 const line = (itemId: string, garment: string, service: string, pieceCount: number, lineTotalMinor: number, handedOverCount = 0): CounterOrderLine => ({
   itemId, garmentId: itemId, serviceId: 'svc', garment, service, quantity: pieceCount, unitPriceMinor: lineTotalMinor / Math.max(1, pieceCount), lineTotalMinor, pieceCount, handedOverCount,
 });
-const order = (over: Partial<CounterSavedOrder> = {}): CounterSavedOrder => ({
-  orderId: 'o-1', orderNumber: '202610170001', customerName: 'Rita Mehta', customerPhone: '9876543210', receivedAt: '2026-10-15T06:00:00Z', promisedAt: '2026-10-17T11:30:00Z',
-  status: 'received', totalMinor: 23000, paidMinor: 0, balanceMinor: 23000, paymentStatus: 'unpaid', collectedAt: null, refundDueMinor: 0, payments: [],
-  lines: [line('iron', 'Shirt', 'Iron', 3, 3000), line('dry', 'Saree', 'Dry Clean', 2, 20000)],
-  pieces: [{ id: 'p-1', itemId: 'i-1', shortId: '2610170001-1', garmentId: 'saree', garment: 'Saree', service: 'Dry Clean', position: 1, total: 2, matched: false, packingMatched: false, collectionMatched: false, tagged: true }],
-  printJobs: [], ...over,
-});
+const order = (over: Partial<CounterSavedOrder> = {}): CounterSavedOrder => {
+  const lines = over.lines ?? [line('iron', 'Shirt', 'Iron', 3, 3000), line('dry', 'Saree', 'Dry Clean', 2, 20000)];
+  const pieces = lines.flatMap(({ itemId, garmentId, garment, service, pieceCount, handedOverCount }) =>
+    Array.from({ length: pieceCount }, (_, index) => ({
+      id: `${itemId}-${index + 1}`, itemId, shortId: '', garmentId, garment, service,
+      position: index + 1, total: pieceCount, matched: false, packingMatched: false,
+      collectionMatched: index < handedOverCount, tagged: true,
+    })),
+  );
+  return {
+    orderId: 'o-1', orderNumber: '202610170001', customerName: 'Rita Mehta', customerPhone: '9876543210', receivedAt: '2026-10-15T06:00:00Z', promisedAt: '2026-10-17T11:30:00Z',
+    status: 'received', totalMinor: 23000, subtotalMinor: 23000, discountMinor: 0, manualDiscountMinor: 0,
+    paidMinor: 0, balanceMinor: 23000, paymentStatus: 'unpaid', collectedAt: null, refundDueMinor: 0,
+    payments: [], lines, pieces, printJobs: [], ...over,
+  };
+};
 const props = (over: Partial<OrderPageProps> = {}): OrderPageProps => ({
   order: order(), isAdmin: true, busy: false, backLabel: 'Orders', onBack: vi.fn(), onOrder: vi.fn(), onError: vi.fn(), onNotice: vi.fn(), onCustomer: vi.fn(),
   onPreviewBill: vi.fn(), onReprintBill: vi.fn(), onReprintTags: vi.fn(), onOpenPrints: vi.fn(), onTrash: vi.fn(), onRequestTrash: vi.fn(), ...over,
 });
 const button = (name: string | RegExp) => screen.getByRole('button', { name }) as HTMLButtonElement;
-const items = () => within(screen.getByRole('list', { name: 'Items' }));
+const items = () => within(screen.getByRole('table', { name: 'Garments' }));
 
-beforeEach(() => { vi.clearAllMocks(); });
-afterEach(cleanup);
+beforeEach(() => {
+  vi.resetAllMocks();
+  vi.stubGlobal('localStorage', jsdom.window.localStorage);
+  localStorage.clear();
+});
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+});
 
 const editableCatalogue = { garments: [], services: [], rates: [] };
 
@@ -78,9 +94,11 @@ describe('OrderPage', () => {
     render(<OrderPage {...props()} />);
     expect(screen.getByRole('heading', { name: '202610170001' })).toBeTruthy();
     expect(screen.getByText('Not collected')).toBeTruthy();
-    expect(items().getByText('3 × Shirt · Iron')).toBeTruthy();
+    expect(items().getByRole('rowheader', { name: /Shirt · Iron/ })).toBeTruthy();
     expect(items().getByText('₹30.00')).toBeTruthy();
-    expect(items().getAllByText('At the shop')).toHaveLength(2);
+    expect(screen.getByRole('button', { name: 'Collect all', pressed: true })).toBeTruthy();
+    expect(button('Collect some')).toBeTruthy();
+    expect(button('Payment only')).toBeTruthy();
     const money = within(screen.getByRole('region', { name: 'Payment' }));
     expect(money.getByText('Balance').nextSibling?.textContent).toBe('₹230.00');
     expect(screen.queryByRole('list', { name: 'Payment history' })).toBeNull();
@@ -107,26 +125,29 @@ describe('OrderPage', () => {
     expect(screen.queryByRole('button', { name: 'Reprint tags' })).toBeNull();
   });
 
-  it('hands over the ticked lines with the share they cost, as the cashier chooses', async () => {
-    const after = order({ paidMinor: 3000, balanceMinor: 20000, lines: [line('iron', 'Shirt', 'Iron', 3, 3000, 3), line('dry', 'Saree', 'Dry Clean', 2, 20000)] });
-    api.recordCounterPayment.mockResolvedValue(order({ paidMinor: 3000, balanceMinor: 20000 }));
-    api.handOverCounterItems.mockResolvedValue(after);
+  it('hands over one shirt from a group with its share of the bill', async () => {
+    const after = order({ paidMinor: 1000, balanceMinor: 22000, lines: [line('iron', 'Shirt', 'Iron', 3, 3000, 1), line('dry', 'Saree', 'Dry Clean', 2, 20000)] });
+    api.recordCounterPayment.mockResolvedValue(order({ paidMinor: 1000, balanceMinor: 22000 }));
+    api.handOverCounterPieces.mockResolvedValue(after);
     const p = props();
     render(<OrderPage {...p} />);
-    fireEvent.click(screen.getByRole('checkbox', { name: 'Hand over 2 × Saree · Dry Clean' }));
-    expect((screen.getByLabelText('Amount received now (₹)') as HTMLInputElement).value).toBe('30.00');
+    fireEvent.click(button('Collect some'));
+    fireEvent.click(button('Collect one more Shirt · Iron'));
+    expect(screen.getByText('1 garment being collected · 4 remaining')).toBeTruthy();
+    expect((screen.getByLabelText('Amount received now (₹)') as HTMLInputElement).value).toBe('10.00');
     fireEvent.click(button('UPI'));
     expect(button('UPI').getAttribute('aria-pressed')).toBe('true');
-    fireEvent.click(button('Receive ₹30.00 and hand over 3 pieces'));
-    await waitFor(() => expect(p.onNotice).toHaveBeenCalledWith('Received ₹30.00. 3 pieces handed over.'));
-    expect(api.recordCounterPayment).toHaveBeenCalledWith('o-1', expect.objectContaining({ amountMinor: 3000, method: 'upi' }));
+    fireEvent.click(button('Receive ₹10.00 and hand over 1 piece'));
+    await waitFor(() => expect(p.onNotice).toHaveBeenCalledWith('Received ₹10.00. 1 piece handed over.'));
+    expect(api.recordCounterPayment).toHaveBeenCalledWith('o-1', expect.objectContaining({ amountMinor: 1000, method: 'upi' }));
+    expect(api.handOverCounterPieces).toHaveBeenCalledWith('o-1', ['iron-1']);
     expect(p.onOrder).toHaveBeenLastCalledWith(after);
   });
 
   it('says why the button cannot be used, and lets the amount be typed', () => {
     render(<OrderPage {...props()} />);
     fireEvent.change(screen.getByLabelText('Amount received now (₹)'), { target: { value: '100' } });
-    expect(screen.getByRole('alert').textContent).toContain('take the whole balance first');
+    expect(screen.getByRole('alert').textContent).toContain('Take the whole balance first');
     expect(button('Receive ₹100.00 and hand over 5 pieces').disabled).toBe(true);
   });
 
@@ -139,9 +160,10 @@ describe('OrderPage', () => {
     });
     render(<OrderPage {...props({ order: part })} />);
     expect(screen.getByText('Part collected')).toBeTruthy();
-    expect(items().getByText('Taken')).toBeTruthy();
-    expect(items().getByText('1 of 2 taken')).toBeTruthy();
-    expect(items().queryByRole('checkbox', { name: /Shirt/ })).toBeNull();
+    const shirt = within(items().getByRole('row', { name: /Shirt/ }));
+    const saree = within(items().getByRole('row', { name: /Saree/ }));
+    expect(shirt.getAllByRole('cell').map(cell => cell.textContent)).toEqual(['3', '3', '0', '0']);
+    expect(saree.getAllByRole('cell').map(cell => cell.textContent)).toEqual(['2', '1', '1', '0']);
     const history = within(screen.getByRole('list', { name: 'Payment history' }));
     expect(history.getByText('UPI')).toBeTruthy();
     expect(history.getByText('Cancelled')).toBeTruthy();
@@ -172,12 +194,68 @@ describe('OrderPage', () => {
 
   it('says it is saving while the pickup is being recorded', async () => {
     let finish: (value: CounterSavedOrder) => void = () => undefined;
-    api.handOverCounterItems.mockReturnValue(new Promise(resolve => { finish = resolve; }));
+    api.handOverCounterPieces.mockReturnValue(new Promise(resolve => { finish = resolve; }));
     render(<OrderPage {...props({ order: order({ paidMinor: 23000, balanceMinor: 0 }) })} />);
     fireEvent.click(button('Hand over 5 pieces'));
     expect(await screen.findByRole('button', { name: 'Saving…' })).toBeTruthy();
     finish(order({ status: 'collected', paidMinor: 23000, balanceMinor: 0 }));
     await waitFor(() => expect(screen.queryByRole('button', { name: 'Saving…' })).toBeNull());
+  });
+
+  it('shows No payment today for a partial pickup', async () => {
+    const p = props();
+    api.handOverCounterPieces.mockResolvedValue(p.order);
+    render(<OrderPage {...p} />);
+    expect(screen.queryByRole('button', { name: 'No payment today' })).toBeNull();
+    fireEvent.click(button('Collect some'));
+    fireEvent.click(button('Collect one more Shirt · Iron'));
+    fireEvent.click(button('No payment today'));
+    expect(screen.queryByLabelText('Amount received now (₹)')).toBeNull();
+    fireEvent.click(button('Hand over 1 piece'));
+    await waitFor(() => expect(p.onNotice).toHaveBeenCalledWith('1 piece handed over.'));
+    expect(api.recordCounterPayment).not.toHaveBeenCalled();
+  });
+
+  it('takes money without collecting garments when Payment only is selected', async () => {
+    const p = props();
+    api.recordCounterPayment.mockResolvedValue(p.order);
+    render(<OrderPage {...p} />);
+    fireEvent.click(button('Payment only'));
+    fireEvent.click(screen.getByText('Other payment methods'));
+    fireEvent.click(button('Card'));
+    fireEvent.change(screen.getByLabelText('Amount received now (₹)'), { target: { value: '50' } });
+    fireEvent.click(button('Receive ₹50.00'));
+    await waitFor(() => expect(p.onNotice).toHaveBeenCalledWith('Received ₹50.00.'));
+    expect(api.recordCounterPayment).toHaveBeenCalledWith('o-1', expect.objectContaining({ amountMinor: 5000, method: 'card' }));
+    expect(api.handOverCounterPieces).not.toHaveBeenCalled();
+  });
+
+  it('recovers a lost payment reply before accepting a fresh pickup or payment', async () => {
+    api.recordCounterPayment.mockRejectedValueOnce(new Error('response lost'));
+    api.getCounterOrder.mockResolvedValue(null);
+    const p = props({ catalogue: editableCatalogue });
+    render(<OrderPage {...p} />);
+    fireEvent.click(button('Receive ₹230.00 and hand over 5 pieces'));
+    await waitFor(() => expect(button('Retry payment').disabled).toBe(false));
+    expect(screen.getByRole('status').textContent).toContain('Retry the saved action');
+    expect(screen.queryByRole('button', { name: 'Collect some' })).toBeNull();
+    expect(button('Edit bill').disabled).toBe(true);
+  });
+
+  it('shows the saved payment and keeps retry available after a pickup response was lost', async () => {
+    const p = props();
+    const collected = order({ status: 'collected', paidMinor: 23000, balanceMinor: 0 });
+    api.recordCounterPayment.mockResolvedValue(order({ paidMinor: 23000, balanceMinor: 0 }));
+    api.handOverCounterPieces.mockRejectedValueOnce(new Error('response lost')).mockResolvedValueOnce(collected);
+    api.getCounterOrder.mockResolvedValue(collected);
+    const { rerender } = render(<OrderPage {...p} />);
+    fireEvent.click(button('Receive ₹230.00 and hand over 5 pieces'));
+    await waitFor(() => expect(p.onOrder).toHaveBeenLastCalledWith(collected));
+    rerender(<OrderPage {...p} order={collected} />);
+    expect(screen.getByText('Payment is saved. Retry the pickup to confirm it.')).toBeTruthy();
+    fireEvent.click(button('Retry pickup'));
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Retry pickup' })).toBeNull());
+    expect(api.recordCounterPayment).toHaveBeenCalledOnce();
   });
 });
 
@@ -187,7 +265,7 @@ describe('OrderPage Cash + UPI split', () => {
     const paid = order({ totalMinor: 50000, paidMinor: 50000, balanceMinor: 0 });
     const after = order({ totalMinor: 50000, status: 'collected', paidMinor: 50000, balanceMinor: 0, lines: [line('iron', 'Shirt', 'Iron', 3, 3000, 3), line('dry', 'Saree', 'Dry Clean', 2, 20000, 2)] });
     api.recordCounterSplitPayment.mockResolvedValue(paid);
-    api.handOverCounterItems.mockResolvedValue(after);
+    api.handOverCounterPieces.mockResolvedValue(after);
     const p = props({ order: open });
     render(<OrderPage {...p} />);
     fireEvent.click(button('Cash + UPI'));
@@ -198,10 +276,10 @@ describe('OrderPage Cash + UPI split', () => {
     expect(cash.value).toBe('');
     expect(upi.value).toBe('');
     fireEvent.change(cash, { target: { value: '200' } });
-    fireEvent.change(upi, { target: { value: '300' } });
+    expect(upi.value).toBe('300.00');
     const payment = within(screen.getByRole('region', { name: 'Payment' }));
     expect(payment.getByText('Combined').nextSibling?.textContent).toBe('₹500.00');
-    expect(payment.getByText('Balance after').nextSibling?.textContent).toBe('₹0.00');
+    expect(payment.getByText('Remaining balance').nextSibling?.textContent).toBe('₹0.00');
     fireEvent.click(button('Receive ₹200.00 Cash + ₹300.00 UPI and hand over 5 pieces'));
     await waitFor(() => expect(p.onNotice).toHaveBeenCalledWith('Received ₹500.00 (₹200.00 Cash + ₹300.00 UPI). 5 pieces handed over. Order collected.'));
     expect(api.recordCounterSplitPayment).toHaveBeenCalledWith('o-1', expect.objectContaining({ cashMinor: 20000, upiMinor: 30000 }));
@@ -214,7 +292,7 @@ describe('OrderPage Cash + UPI split', () => {
     expect(screen.getByRole('alert').textContent).toBe('Enter a positive Cash amount and a positive UPI amount.');
     fireEvent.change(screen.getByLabelText('Cash amount (₹)'), { target: { value: '100' } });
     fireEvent.change(screen.getByLabelText('UPI amount (₹)'), { target: { value: '100' } });
-    expect(screen.getByRole('alert').textContent).toContain('take the whole balance first');
+    expect(screen.getByRole('alert').textContent).toContain('Take the whole balance first');
     expect(button('Receive ₹100.00 Cash + ₹100.00 UPI and hand over 5 pieces').disabled).toBe(true);
   });
 });

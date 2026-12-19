@@ -3865,7 +3865,7 @@ pub async fn record_payment(
             .await?
             .ok_or("Order not found.".into());
     }
-    let row = sqlx::query("SELECT total_amount,status FROM orders WHERE id=?")
+    let row = sqlx::query("SELECT total_amount,status,trashed_at FROM orders WHERE id=?")
         .bind(order_id)
         .fetch_optional(&mut *tx)
         .await
@@ -3875,6 +3875,10 @@ pub async fn record_payment(
     let status: String = row.try_get("status").map_err(db_err)?;
     if status == "cancelled" {
         return Err("Payments cannot be added to a cancelled order.".into());
+    }
+    let trashed_at: Option<String> = row.try_get("trashed_at").map_err(db_err)?;
+    if trashed_at.is_some() {
+        return Err("Payments cannot be added to a trashed order.".into());
     }
     let total_minor = (total * 100.0).round() as i64;
     let paid_minor = paid_amount_minor(&mut tx, order_id).await?;
@@ -11260,7 +11264,7 @@ mod counter_tests {
     }
 
     #[test]
-    fn a_split_payment_is_refused_on_a_cancelled_or_trashed_bill() {
+    fn payments_are_refused_on_cancelled_or_trashed_bills() {
         tauri::async_runtime::block_on(async {
             let path = fixture_path();
             let db = DatabaseState::open(path.clone()).await;
@@ -11284,6 +11288,17 @@ mod counter_tests {
             .await
             .unwrap_err();
             assert!(err.contains("cancelled"), "{err}");
+            assert_eq!(
+                record_payment(
+                    &db,
+                    &admin,
+                    &cancelled.order_id,
+                    settle(100, "single-cancelled"),
+                )
+                .await
+                .unwrap_err(),
+                "Payments cannot be added to a cancelled order."
+            );
             let trashed = ready_order(&db, &staff, order_input(1), "split-trash", None).await;
             trash_order(&db, &admin, &trashed.order_id).await.unwrap();
             let err = record_split_payment(
@@ -11295,6 +11310,23 @@ mod counter_tests {
             .await
             .unwrap_err();
             assert!(err.contains("trashed"), "{err}");
+            assert_eq!(
+                record_payment(
+                    &db,
+                    &admin,
+                    &trashed.order_id,
+                    settle(100, "single-trashed"),
+                )
+                .await
+                .unwrap_err(),
+                "Payments cannot be added to a trashed order."
+            );
+            assert!(get_saved(&db, &trashed.order_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .payments
+                .is_empty());
             cleanup(db, path).await;
         });
     }
