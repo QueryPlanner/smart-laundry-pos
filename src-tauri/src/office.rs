@@ -8,6 +8,7 @@
 use chrono::{Datelike, Duration, Months, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
+use std::collections::BTreeMap;
 use tauri::State;
 use uuid::Uuid;
 
@@ -247,16 +248,43 @@ pub struct CustomerDetail {
 
 /// Prefer the saved customer ID. For older unlinked orders, a shared phone also needs a name match.
 const OWN_ORDER: &str = "(o.trashed_at IS NULL AND (o.customer_id=c.id OR (
-    o.customer_id IS NULL AND o.customer_phone=c.phone AND c.id=(
-        SELECT owner.id FROM customers owner WHERE owner.phone=o.customer_phone
-        AND (TRIM(owner.name)=TRIM(o.customer_name) COLLATE NOCASE OR NOT EXISTS(
-            SELECT 1 FROM customers other WHERE other.phone=owner.phone AND other.id<>owner.id
-        )) ORDER BY owner.created_at,owner.id LIMIT 1
+    o.customer_id IS NULL AND o.customer_phone=c.phone AND (
+        NOT EXISTS(SELECT 1 FROM customers other WHERE other.phone=c.phone AND other.id<>c.id)
+        OR EXISTS(SELECT 1 FROM legacy_owners owner WHERE owner.order_id=o.id AND owner.customer_id=c.id)
     )
 )))";
+const LEGACY_OWNERS: &str = "WITH legacy_owners(order_id,customer_id) AS MATERIALIZED (
+    SELECT key,value FROM json_each(?1)
+)";
 const VALID_ORDER: &str = "o.status<>'cancelled'";
-const ORDER_PERIOD: &str = "(?1 IS NULL OR date(o.received_at,'+330 minutes') BETWEEN ?1 AND ?2)";
-const PAYMENT_PERIOD: &str = "(?1 IS NULL OR date(p.recorded_at,'+330 minutes') BETWEEN ?1 AND ?2)";
+const ORDER_PERIOD: &str = "(?2 IS NULL OR date(o.received_at,'+330 minutes') BETWEEN ?2 AND ?3)";
+const PAYMENT_PERIOD: &str = "(?2 IS NULL OR date(p.recorded_at,'+330 minutes') BETWEEN ?2 AND ?3)";
+
+/// Resolve unlinked orders on shared phones in the caller's transaction, using the same name
+/// normalization as customer lookup. SQL handles explicit IDs and single-customer phones.
+async fn legacy_shared_phone_owners(
+    conn: &mut sqlx::SqliteConnection,
+    customer_id: Option<&str>,
+) -> Result<String, String> {
+    let candidates: Vec<(String, String, String, String)> = sqlx::query_as(
+        "SELECT o.id,o.customer_name,c.id,c.name FROM orders o JOIN customers c ON c.phone=o.customer_phone
+         WHERE o.customer_id IS NULL AND o.trashed_at IS NULL
+         AND (?1 IS NULL OR c.phone=(SELECT phone FROM customers WHERE id=?1))
+         AND EXISTS(SELECT 1 FROM customers other WHERE other.phone=c.phone AND other.id<>c.id)
+         ORDER BY o.id,c.created_at,c.id",
+    )
+    .bind(customer_id)
+    .fetch_all(conn)
+    .await
+    .map_err(db_err)?;
+    let mut owners = BTreeMap::new();
+    for (order_id, recorded_name, candidate_id, candidate_name) in candidates {
+        if name_key(&recorded_name) == name_key(&candidate_name) {
+            owners.entry(order_id).or_insert(candidate_id);
+        }
+    }
+    Ok(serde_json::json!(owners).to_string())
+}
 
 fn customer_select(filter: &str) -> String {
     format!(
@@ -295,7 +323,18 @@ async fn customer_in(
     conn: &mut sqlx::SqliteConnection,
     id: &str,
 ) -> Result<Option<CustomerRow>, String> {
-    let row = sqlx::query(&customer_select("WHERE c.id=?3"))
+    let owners = legacy_shared_phone_owners(conn, Some(id)).await?;
+    customer_with_legacy_owners(conn, id, &owners).await
+}
+
+async fn customer_with_legacy_owners(
+    conn: &mut sqlx::SqliteConnection,
+    id: &str,
+    owners: &str,
+) -> Result<Option<CustomerRow>, String> {
+    let sql = format!("{LEGACY_OWNERS} {}", customer_select("WHERE c.id=?4"));
+    let row = sqlx::query(&sql)
+        .bind(owners)
         .bind(Option::<String>::None)
         .bind(Option::<String>::None)
         .bind(id)
@@ -396,13 +435,17 @@ async fn list_customers_on_date(
         (false, CustomerSort::Name) => "",
     };
     let customers = customer_select(
-        "WHERE (?3='' OR c.name LIKE ?4 ESCAPE '\\' OR c.customer_code LIKE ?4 ESCAPE '\\' \
-         OR c.phone LIKE ?5 ESCAPE '\\' OR c.alternate_phone LIKE ?5 ESCAPE '\\')",
+        "WHERE (?4='' OR c.name LIKE ?5 ESCAPE '\\' OR c.customer_code LIKE ?5 ESCAPE '\\' \
+         OR c.phone LIKE ?6 ESCAPE '\\' OR c.alternate_phone LIKE ?6 ESCAPE '\\')",
     );
     let sql = format!(
-        "SELECT * FROM ({customers}) {eligible} ORDER BY {rank}name COLLATE NOCASE,created_at,id LIMIT ?6 OFFSET ?7",
+        "{LEGACY_OWNERS} SELECT * FROM ({customers}) {eligible}
+         ORDER BY {rank}name COLLATE NOCASE,created_at,id LIMIT ?7 OFFSET ?8",
     );
+    let mut tx = db.writer_pool()?.begin().await.map_err(db_err)?;
+    let owners = legacy_shared_phone_owners(&mut tx, None).await?;
     let rows = sqlx::query(&sql)
+        .bind(owners)
         .bind(filter.period.first_day(today).map(date_text))
         .bind(date_text(today))
         .bind(query)
@@ -410,9 +453,10 @@ async fn list_customers_on_date(
         .bind(phone)
         .bind(i64::from(limit))
         .bind(i64::from(offset))
-        .fetch_all(db.writer_pool()?)
+        .fetch_all(&mut *tx)
         .await
         .map_err(db_err)?;
+    tx.commit().await.map_err(db_err)?;
     rows.iter().map(customer_row).collect()
 }
 
@@ -422,12 +466,14 @@ pub async fn get_customer(
     customer_id: &str,
 ) -> Result<Option<CustomerDetail>, String> {
     require_actor(session)?;
-    let mut conn = db.writer_pool()?.acquire().await.map_err(db_err)?;
-    let Some(customer) = customer_in(&mut conn, customer_id).await? else {
+    let mut tx = db.writer_pool()?.begin().await.map_err(db_err)?;
+    let owners = legacy_shared_phone_owners(&mut tx, Some(customer_id)).await?;
+    let Some(customer) = customer_with_legacy_owners(&mut tx, customer_id, &owners).await? else {
+        tx.commit().await.map_err(db_err)?;
         return Ok(None);
     };
     let rows = sqlx::query(&format!(
-        "SELECT o.id,o.order_number,o.customer_name,o.customer_phone,o.status,o.received_at,o.expected_ready_at,o.total_amount,\
+        "{LEGACY_OWNERS} SELECT o.id,o.order_number,o.customer_name,o.customer_phone,o.status,o.received_at,o.expected_ready_at,o.total_amount,\
          COALESCE((SELECT SUM(p.amount) FROM payments p WHERE p.order_id=o.id AND p.voided_at IS NULL),0.0) AS paid,\
          COALESCE((SELECT COUNT(*) FROM order_pieces p WHERE p.order_id=o.id),0) AS pieces,\
          COALESCE((SELECT COUNT(*) FROM order_pieces p WHERE p.order_id=o.id AND p.tagged=0),0) AS untagged,\
@@ -435,14 +481,16 @@ pub async fn get_customer(
          (SELECT COUNT(*) FROM piece_matches pm WHERE pm.order_id=o.id AND pm.stage='collection') AS handed_over,\
          COALESCE((SELECT group_concat(t,', ') FROM (SELECT CAST(ROUND(i.quantity) AS INTEGER)||' '||i.item_name||' · '||i.service_name AS t FROM order_items i WHERE i.order_id=o.id ORDER BY i.created_at,i.rowid)),'') AS items_text,\
          CASE WHEN o.status IN ('received','washing','drying','ironing','quality_check','packing') AND CAST(strftime('%s',o.expected_ready_at) AS INTEGER) < CAST(strftime('%s','now') AS INTEGER) THEN 1 ELSE 0 END AS overdue \
-         FROM customers c JOIN orders o ON {OWN_ORDER} WHERE c.id=?1 \
-         ORDER BY o.created_at DESC LIMIT ?2",
+         FROM customers c JOIN orders o ON {OWN_ORDER} WHERE c.id=?2 \
+         ORDER BY o.created_at DESC LIMIT ?3",
     ))
+    .bind(owners)
     .bind(customer_id)
     .bind(RECENT_ORDERS)
-    .fetch_all(&mut *conn)
+    .fetch_all(&mut *tx)
     .await
     .map_err(db_err)?;
+    tx.commit().await.map_err(db_err)?;
     let recent_orders = rows
         .iter()
         .map(|r| {
@@ -2634,7 +2682,7 @@ mod office_tests {
     fn shared_phone_does_not_duplicate_legacy_orders_or_spending() {
         run(async {
             let f = fixture().await;
-            let priya = create_customer(&f.db, &f.staff, customer("Priya", "9876543210"))
+            let elodie = create_customer(&f.db, &f.staff, customer("Élodie Dutt", "9876543210"))
                 .await
                 .unwrap();
             let rahul = create_customer(&f.db, &f.staff, customer("Rahul", "9876543210"))
@@ -2642,15 +2690,15 @@ mod office_tests {
                 .unwrap();
             let at = "2026-01-01T10:00:00Z";
             for (number, customer_id, recorded_name, payment) in [
-                ("LEGACY", None, " PRIYA ", 120.0),
+                ("LEGACY", None, "  éLODIE\u{2003}  DUTT ", 120.0),
                 ("UNMATCHED", None, "Walk-in", 80.0),
-                ("LINKED", Some(rahul.id.as_str()), "Priya", 50.0),
+                ("LINKED", Some(rahul.id.as_str()), "Élodie Dutt", 50.0),
             ] {
                 let order_id = insert_order(
                     &f.db,
                     number,
                     customer_id,
-                    &priya.phone,
+                    &elodie.phone,
                     "ready",
                     200.0,
                     &f.staff_id,
@@ -2683,17 +2731,17 @@ mod office_tests {
                     .map(|row| (row.id.as_str(), row.order_count, row.spent_minor))
                     .collect::<Vec<_>>(),
                 [
-                    (priya.id.as_str(), 1, 12_000),
+                    (elodie.id.as_str(), 1, 12_000),
                     (rahul.id.as_str(), 1, 5_000)
                 ]
             );
-            for (id, number) in [(&priya.id, "LEGACY"), (&rahul.id, "LINKED")] {
+            for (id, number) in [(&elodie.id, "LEGACY"), (&rahul.id, "LINKED")] {
                 let profile = get_customer(&f.db, &f.staff, id).await.unwrap().unwrap();
                 assert_eq!(profile.recent_orders.len(), 1);
                 assert_eq!(profile.recent_orders[0].order_number, number);
             }
             let same_phone =
-                create_customer(&f.db, &f.staff, customer("Other customer", &priya.phone))
+                create_customer(&f.db, &f.staff, customer("Other customer", &elodie.phone))
                     .await
                     .unwrap();
             assert!(get_customer(&f.db, &f.staff, &same_phone.id)
