@@ -1498,6 +1498,57 @@ fn a_v9_database_upgrades_through_v10_and_keeps_its_payments() {
 }
 
 #[test]
+fn opens_a_v0_10_database_with_its_customer_payments_and_partial_pickup() {
+    tauri::async_runtime::block_on(async {
+        let temporary = TempDatabase::new();
+        create_schema_file(&temporary.path, 12).await;
+        let setup = connect_writer_pool(&temporary.path, false, 1)
+            .await
+            .unwrap();
+        seed_order_with_payments(&setup).await;
+        sqlx::query("INSERT INTO customers(id,customer_code,name,phone,created_at,updated_at,origin_device_id) VALUES('customer-1','C-00001','Asha','9800000001',?1,?1,'device-1')")
+            .bind(RECEIVED_AT).execute(&setup).await.unwrap();
+        sqlx::query("UPDATE orders SET customer_id='customer-1',total_amount=150,subtotal=150,payment_status='partially_paid',expected_ready_at=received_at WHERE id='order-1'")
+            .execute(&setup).await.unwrap();
+        sqlx::query("UPDATE order_items SET quantity=2,rate=75,line_total=150 WHERE id='item-1'")
+            .execute(&setup)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO counter_accounts(id,full_name,pin_hash,pin_salt,role,created_at,updated_at) SELECT id,full_name,pin_hash,pin_salt,role,created_at,updated_at FROM local_users WHERE id='staff-1'")
+            .execute(&setup).await.unwrap();
+        sqlx::query("INSERT INTO piece_matches(id,order_id,piece_id,stage,matched_by,matched_at) VALUES('pickup-1','order-1','piece-1','collection','staff-1',?)")
+            .bind(LATER_AT).execute(&setup).await.unwrap();
+        setup.close().await;
+
+        let state = open(&temporary.path).await;
+        assert_eq!(state.info().error, None);
+        let customer: (String, String) = sqlx::query_as(
+            "SELECT c.name,c.phone FROM customers c JOIN orders o ON o.customer_id=c.id WHERE o.id='order-1'",
+        )
+        .fetch_one(&state.pools().unwrap().writer)
+        .await
+        .unwrap();
+        assert_eq!(customer, ("Asha".to_string(), "9800000001".to_string()));
+        let order = crate::counter::get_saved(&state, "order-1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(order.status, "received");
+        assert_eq!(order.collected_at, None);
+        assert_eq!(
+            (order.total_minor, order.paid_minor, order.balance_minor),
+            (15000, 10000, 5000)
+        );
+        assert_eq!(order.payments.len(), 2);
+        assert_eq!(order.lines.len(), 1);
+        assert_eq!(order.lines[0].piece_count, 2);
+        assert_eq!(order.lines[0].handed_over_count, 1);
+        assert!(order.pieces[0].collection_matched);
+        assert!(!order.pieces[1].collection_matched);
+    });
+}
+
+#[test]
 fn a_split_payment_survives_backup_and_restore() {
     tauri::async_runtime::block_on(async {
         let source = TempDatabase::new();

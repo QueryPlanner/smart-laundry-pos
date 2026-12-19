@@ -162,6 +162,155 @@ async fn insert_marker(state: &DatabaseState, key: &str, value: &str) {
 }
 
 #[test]
+fn a_quantity_pickup_and_split_payment_reconcile_after_reopening() {
+    let temporary = TempDirectory::new();
+    let path = temporary.database_path();
+    let session = CounterSession::default();
+    session
+        .set(counter::SessionActor {
+            id: "fixture-admin".into(),
+            role: "admin".into(),
+        })
+        .unwrap();
+    let split_input = counter::RecordSplitPaymentInput {
+        cash_minor: 2000,
+        upi_minor: 3000,
+        reference: None,
+        idempotency_key: "fixture-split".into(),
+    };
+    let split_payload = serde_json::to_value(&split_input).unwrap();
+    let order = tauri::async_runtime::block_on(async {
+        let db = DatabaseState::open(path.clone()).await;
+        sqlx::query("INSERT INTO local_users(id,full_name,pin_hash,pin_salt,role,created_at,updated_at) VALUES('fixture-admin','Fixture Admin','hash','salt','admin',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)")
+            .execute(db.writer_pool().unwrap()).await.unwrap();
+        sqlx::query("INSERT INTO counter_accounts(id,full_name,pin_hash,pin_salt,role,created_at,updated_at) VALUES('fixture-admin','Fixture Admin','hash','salt','admin',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)")
+            .execute(db.writer_pool().unwrap()).await.unwrap();
+        let input = counter::OrderInput {
+            customer: counter::CustomerInput {
+                name: "Asha".into(),
+                phone: "9800000001".into(),
+                customer_id: None,
+                address: None,
+            },
+            items: vec![counter::LineInput {
+                garment_id: "g-shirt".into(),
+                service_id: "svc-iron".into(),
+                quantity: 3,
+                unit_price_override_minor: Some(5000),
+            }],
+            manual_discount_minor: None,
+        };
+        let reviewed_quote = counter::quote(&db, &session, &input).await.unwrap();
+        let order = counter::save_order(
+            &db,
+            &session,
+            counter::SaveInput {
+                order: input,
+                idempotency_key: "fixture-quantity-order".into(),
+                payment: None,
+                reviewed_quote,
+                print_preferences: None,
+            },
+        )
+        .await
+        .unwrap();
+        let first = counter::hand_over_pieces(
+            &db,
+            &session,
+            &order.order_id,
+            &[order.pieces[0].id.clone()],
+        )
+        .await
+        .unwrap();
+        assert_eq!(first.lines[0].handed_over_count, 1);
+        let paid = counter::record_split_payment(&db, &session, &order.order_id, split_input)
+            .await
+            .unwrap();
+        assert_eq!(paid.balance_minor, 10000);
+        let partial = counter::hand_over_pieces(
+            &db,
+            &session,
+            &order.order_id,
+            &[order.pieces[1].id.clone()],
+        )
+        .await
+        .unwrap();
+        assert_eq!(partial.lines[0].handed_over_count, 2);
+        let paid_at = paid.payments[0].at.parse().unwrap();
+        let report = insights::daily_report_at(&db, &session, paid_at)
+            .await
+            .unwrap();
+        let row = report
+            .rows
+            .iter()
+            .find(|row| row.bill_number == order.order_number)
+            .unwrap();
+        assert_eq!(
+            (row.cash_minor, row.upi_minor, row.net_minor),
+            (2000, 3000, 5000)
+        );
+        order
+    });
+    let pickup = |index: usize| {
+        (
+            "counter_hand_over_pieces".into(),
+            json!({"orderId": order.order_id, "pieceIds": [order.pieces[index].id]}),
+        )
+    };
+    let split = (
+        "counter_record_split_payment".into(),
+        json!({"orderId": order.order_id, "input": split_payload}),
+    );
+    let queue_counts = ("counter_order_queue_counts".into(), json!({}));
+
+    let responses = run_mock_app(
+        move |_| Ok(path),
+        vec![
+            (
+                "counter_get_order".into(),
+                json!({"orderId": order.order_id}),
+            ),
+            queue_counts.clone(),
+            split,
+            pickup(2),
+            (
+                "counter_record_payment".into(),
+                json!({"orderId": order.order_id, "input": {
+                    "amountMinor": 10000, "method": "cash", "idempotencyKey": "fixture-final-payment"
+                }}),
+            ),
+            pickup(2),
+            queue_counts,
+        ],
+    );
+    let reopened = responses[0].as_ref().unwrap();
+    assert_eq!(reopened["status"], "received");
+    assert_eq!(reopened["lines"][0]["handedOverCount"], 2);
+    assert_eq!(responses[1].as_ref().unwrap()["open"], 1);
+    assert_eq!(
+        responses[2].as_ref().unwrap()["payments"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(responses[3]
+        .as_ref()
+        .unwrap_err()
+        .as_str()
+        .unwrap()
+        .contains("before the last items go"));
+    assert_eq!(responses[4].as_ref().unwrap()["balanceMinor"], 0);
+    let final_bill = responses[5].as_ref().unwrap();
+    assert_eq!(final_bill["status"], "collected");
+    assert_eq!(final_bill["lines"][0]["handedOverCount"], 3);
+    let payments = final_bill["payments"].as_array().unwrap();
+    assert_eq!(payments.len(), 3);
+    assert_eq!(responses[6].as_ref().unwrap()["open"], 0);
+    assert_eq!(responses[6].as_ref().unwrap()["collected"], 1);
+}
+
+#[test]
 fn commands_round_trip_through_mock_ipc() {
     let live = TempDirectory::new();
     let source = TempDirectory::new();

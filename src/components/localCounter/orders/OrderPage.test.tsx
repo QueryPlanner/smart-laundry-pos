@@ -15,7 +15,7 @@ const order = (over: Partial<CounterSavedOrder> = {}): CounterSavedOrder => ({
   orderId: 'o-1', orderNumber: '202610170001', customerName: 'Rita Mehta', customerPhone: '9876543210', receivedAt: '2026-10-15T06:00:00Z', promisedAt: '2026-10-17T11:30:00Z',
   status: 'received', totalMinor: 23000, paidMinor: 0, balanceMinor: 23000, paymentStatus: 'unpaid', collectedAt: null, refundDueMinor: 0, payments: [],
   lines: [line('iron', 'Shirt', 'Iron', 3, 3000), line('dry', 'Saree', 'Dry Clean', 2, 20000)],
-  pieces: [{ id: 'p-1', shortId: '2610170001-1', garmentId: 'saree', garment: 'Saree', service: 'Dry Clean', position: 1, total: 2, matched: false, packingMatched: false, collectionMatched: false, tagged: true }],
+  pieces: [{ id: 'p-1', itemId: 'i-1', shortId: '2610170001-1', garmentId: 'saree', garment: 'Saree', service: 'Dry Clean', position: 1, total: 2, matched: false, packingMatched: false, collectionMatched: false, tagged: true }],
   printJobs: [], ...over,
 });
 const props = (over: Partial<OrderPageProps> = {}): OrderPageProps => ({

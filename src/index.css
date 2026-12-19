@@ -691,7 +691,7 @@ All colors MUST be HSL.
 @media (max-width:900px){.counter-order-row{grid-template-columns:minmax(0,1fr);grid-template-areas:"open" "customer" "match" "action"}.counter-order-open{grid-template-columns:auto minmax(0,1fr)}}
 /* Pickup state: the words say it; colour and border style add a second cue. */
 .counter-pickup-chip{display:inline-flex;justify-self:start;padding:3px 10px;border:1px solid #e8c97a;border-radius:999px;background:#fff8e6;color:#7a5200;font-size:12px;font-weight:750;white-space:nowrap}
-.counter-pickup-chip.part{border-style:dashed;border-color:#8fb3d9;background:#eef5fc;color:#1d4f80}
+.counter-pickup-chip.part{border-style:dashed;border-color:#8fb3d9;background:#eef5fc;color:#1d4f80;white-space:normal}
 .counter-pickup-chip.collected{border-color:#a9dcc3;background:#e4f5ec;color:#176344}
 .counter-pickup-chip.cancelled{border:2px solid #d98a7b;background:#fff0ed;color:#9a3e2f}
 /* Order page: one row per bill line, with its tick, amount and how much of it has gone. */

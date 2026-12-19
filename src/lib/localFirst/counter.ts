@@ -72,7 +72,7 @@ export interface CounterSaveInput extends CounterOrderInput {
   printPreferences?: { printBill: boolean; tags: { garmentId: string; serviceId: string; tagged: boolean }[] };
 }
 export interface CounterPiece {
-  id: string; shortId: string; garmentId: string; garment: string; service: string;
+  id: string; itemId: string; shortId: string; garmentId: string; garment: string; service: string;
   position: number; total: number; matched: boolean; packingMatched: boolean; collectionMatched: boolean;
   tagged: boolean;
 }
@@ -253,6 +253,9 @@ export const updateCounterOrderStatus = (orderId: string, status: CounterProcess
 /** Hands the pieces of these bill lines to the customer. The last ones need the bill paid. */
 export const handOverCounterItems = (orderId: string, itemIds: string[]): Promise<CounterSavedOrder> =>
   call('counter_hand_over_items', { orderId, itemIds });
+/** Hands over exact pieces so retrying the same pickup cannot take more from a line. */
+export const handOverCounterPieces = (orderId: string, pieceIds: string[]): Promise<CounterSavedOrder> =>
+  call('counter_hand_over_pieces', { orderId, pieceIds });
 export const collectCounterOrder = (orderId: string, pieceIds: string[], requestId: string, payment?: CounterRecordPaymentInput): Promise<CounterSavedOrder> =>
   call('counter_collect_order', { orderId, pieceIds, requestId, payment });
 /** Admin only. Voids every payment on the order and marks it cancelled; `reason` must be 3 to 200 characters. */
