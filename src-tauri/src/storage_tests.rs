@@ -2897,11 +2897,13 @@ fn failed_startup_can_stage_a_restore_and_recover_after_database_lock_releases()
         let journal_pool = connect_writer_pool(&live.path, false, 1)
             .await
             .expect("the live database should open to prepare the locking fixture");
+        let mut journal_connection = journal_pool.acquire().await.unwrap();
         let journal_mode: String = sqlx::query_scalar("PRAGMA journal_mode = DELETE")
-            .fetch_one(&journal_pool)
+            .fetch_one(&mut *journal_connection)
             .await
             .expect("the database should switch to rollback-journal mode");
         assert_eq!(journal_mode.to_ascii_lowercase(), "delete");
+        journal_connection.close().await.unwrap();
         journal_pool.close().await;
 
         let locking_pool = connect_writer_pool(&live.path, false, 1)
@@ -2934,19 +2936,21 @@ fn failed_startup_can_stage_a_restore_and_recover_after_database_lock_releases()
             .execute(&mut *locking_connection)
             .await
             .expect("the external SQLite lock should release without changing live data");
-        drop(locking_connection);
+        locking_connection.close().await.unwrap();
         locking_pool.close().await;
         drop(failed_startup);
 
         let verify_pool = connect_reader_pool(&live.path, 1)
             .await
             .expect("the original database should remain readable after the lock releases");
+        let mut verify_connection = verify_pool.acquire().await.unwrap();
         let original_marker: String =
             sqlx::query_scalar("SELECT value FROM app_settings WHERE key = 'restore-marker'")
-                .fetch_one(&verify_pool)
+                .fetch_one(&mut *verify_connection)
                 .await
                 .unwrap();
         assert_eq!(original_marker, "locked-original");
+        verify_connection.close().await.unwrap();
         verify_pool.close().await;
 
         let restored = open(&live.path).await;
@@ -4383,12 +4387,15 @@ fn interrupted_restore_compensates_for_corrupt_live_replacement_in_each_phase() 
             let old = unique_sibling_path(&live.path, "restore-original", "db").unwrap();
             fs::rename(&live.path, &old).unwrap();
             let original_pool = connect_reader_pool(&old, 1).await.unwrap();
+            let mut original_connection = original_pool.acquire().await.unwrap();
             let original_marker: String =
                 sqlx::query_scalar("SELECT value FROM app_settings WHERE key = 'restore-marker'")
-                    .fetch_one(&original_pool)
+                    .fetch_one(&mut *original_connection)
                     .await
                     .unwrap();
             assert_eq!(original_marker, "original-before-corrupt-replacement");
+            // Close the underlying file before recovery renames it on Windows.
+            original_connection.close().await.unwrap();
             original_pool.close().await;
             let corrupt_replacement = b"corrupt installed replacement";
             fs::write(&live.path, corrupt_replacement).unwrap();
