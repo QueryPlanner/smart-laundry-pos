@@ -1,14 +1,15 @@
 // @vitest-environment jsdom
 import React from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { DashboardPage } from './DashboardPage';
 import { overviewOf, pointOf, summaryOf } from './insightFixtures';
 import { money } from './ui';
 import type { CounterAccount } from '@/lib/localFirst/counter';
 
-const api = vi.hoisted(() => ({ getDashboardOverview: vi.fn(), getSalesSeries: vi.fn() }));
+const api = vi.hoisted(() => ({ getDashboardOverview: vi.fn(), getSalesSeries: vi.fn(), listOfficeCustomers: vi.fn() }));
 vi.mock('@/lib/localFirst/insights', () => api);
+vi.mock('@/lib/localFirst/office', () => api);
 
 const staff: CounterAccount = { id: 's1', fullName: 'Clerk', role: 'staff', active: true };
 const series = {
@@ -20,7 +21,7 @@ const series = {
 };
 
 const setup = () => {
-  const props = { account: staff, onError: vi.fn(), onNotice: vi.fn(), onOpenOrder: vi.fn(), onOpenSales: vi.fn() };
+  const props = { account: staff, onError: vi.fn(), onNotice: vi.fn(), onOpenOrder: vi.fn(), onOpenSales: vi.fn(), onOpenRankings: vi.fn() };
   const view = render(<DashboardPage {...props} />);
   return { props, ...view };
 };
@@ -31,6 +32,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   api.getDashboardOverview.mockResolvedValue(overviewOf());
   api.getSalesSeries.mockResolvedValue(series);
+  api.listOfficeCustomers.mockResolvedValue([]);
 });
 afterEach(cleanup);
 
@@ -81,6 +83,54 @@ describe('DashboardPage', () => {
     expect(within(recent).getByText(money(12000))).toBeTruthy();
     fireEvent.click(within(recent).getByRole('button', { name: 'LA-2026-00002' }));
     expect(props.onOpenOrder).toHaveBeenCalledWith('o2');
+  });
+
+  it('previews the five highest spenders and opens the full ranking or a profile', async () => {
+    api.listOfficeCustomers.mockResolvedValue([{ id: 'c1', name: 'Priya', spentMinor: 1850000, orderCount: 42, lastOrderAt: '2026-03-14T08:30:00Z' }]);
+    const { props } = setup();
+    const preview = within(await screen.findByRole('region', { name: 'Top customers' }));
+    const row = (await preview.findByRole('button', { name: 'Priya' })).closest('tr') as HTMLElement;
+    expect(api.listOfficeCustomers).toHaveBeenCalledWith('', 0, 5, { sort: 'top' });
+    expect(within(row).getByText('1')).toBeTruthy();
+    expect(within(row).getByText(money(1850000))).toBeTruthy();
+    expect(within(row).getByText('42')).toBeTruthy();
+    expect(within(row).getByText('14 Mar 2026')).toBeTruthy();
+    fireEvent.click(preview.getByRole('button', { name: 'View all' }));
+    fireEvent.click(preview.getByRole('button', { name: 'Priya' }));
+    expect(props.onOpenRankings.mock.calls).toEqual([[], ['c1']]);
+  });
+
+  it('keeps the ranking link available while loading, when empty, and when the ranking query fails', async () => {
+    let finish: (value: unknown) => void;
+    const failing = new Error('ranking query failed');
+    api.listOfficeCustomers.mockReturnValueOnce(new Promise(resolve => { finish = resolve; })).mockRejectedValueOnce(failing);
+    const { props } = setup();
+    await screen.findByRole('button', { name: 'View all' });
+    expect(screen.queryByText('No customer payments yet.')).toBeNull();
+    await act(async () => finish([]));
+    expect(screen.getByText('No customer payments yet.')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+    await waitFor(() => expect(props.onError).toHaveBeenCalledWith(failing));
+    expect(screen.getByRole('button', { name: 'View all' })).toBeTruthy();
+  });
+
+  it('ignores stale rankings and ranking failures', async () => {
+    let finish: (value: unknown) => void;
+    let fail: (error: Error) => void;
+    api.listOfficeCustomers
+      .mockReturnValueOnce(new Promise(resolve => { finish = resolve; }))
+      .mockReturnValueOnce(new Promise((_, reject) => { fail = reject; }))
+      .mockResolvedValueOnce([]);
+    const { props } = setup();
+    fireEvent.click(await screen.findByRole('button', { name: 'Refresh' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+    await screen.findByText('No customer payments yet.');
+    await act(async () => {
+      finish([{ id: 'old', name: 'Stale result' }]);
+      fail(new Error('stale ranking failure'));
+    });
+    expect(screen.queryByText('Stale result')).toBeNull();
+    expect(props.onError).not.toHaveBeenCalled();
   });
 
   it('says so when there are no orders, and how much was refunded', async () => {
@@ -135,6 +185,7 @@ describe('DashboardPage', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
     await waitFor(() => expect(api.getDashboardOverview).toHaveBeenCalledTimes(2));
     await waitFor(() => expect(api.getSalesSeries).toHaveBeenCalledTimes(2));
+    expect(api.listOfficeCustomers).toHaveBeenCalledTimes(2);
   });
 
   it('reports a failed load and stays on the loading screen', async () => {

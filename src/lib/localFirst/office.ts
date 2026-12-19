@@ -24,17 +24,20 @@ export interface OfficeCustomerFields {
 export interface OfficeCustomer {
   id: string; customerCode: string; name: string; phone: string; alternatePhone: string | null;
   address: string | null; customerType: CustomerType; notes: string | null; createdAt: string;
-  /** Every order, cancelled ones included. */
+  /** Orders in the selected period, excluding cancelled and trashed bills. */
   orderCount: number;
-  /** Paise billed; cancelled orders are not billed. */
+  /** Paise billed in the selected period. */
   billedMinor: number;
+  /** Paise received in the selected period, excluding voided payments. */
+  spentMinor: number;
   lastOrderAt: string | null;
   /** The owner has set an automatic discount for this customer. */
   hasDiscountRule: boolean;
 }
 export interface OfficeCustomerDetail { customer: OfficeCustomer; recentOrders: CounterOrderSummary[] }
 export type OfficeCustomerSort = 'name' | 'top' | 'mostOrders';
-export interface OfficeCustomerFilter { sort?: OfficeCustomerSort; repeatOnly?: boolean }
+export type OfficeCustomerPeriod = 'allTime' | 'thisMonth' | 'lastThreeMonths' | 'thisYear';
+export interface OfficeCustomerFilter { sort?: OfficeCustomerSort; repeatOnly?: boolean; period?: OfficeCustomerPeriod }
 
 export interface OfficeExpenseFilter {
   /** First day included, `YYYY-MM-DD` in shop time. */

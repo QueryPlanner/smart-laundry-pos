@@ -17,7 +17,7 @@ vi.mock('@/lib/localFirst/counter', () => api);
 // The section screens are built and tested on their own. Here each one is a stand-in that shows
 // who it was given and can ask the shell to open an order, so only the shell's wiring is under test.
 const received = vi.hoisted(() => ({ props: {} as Record<string, unknown> }));
-const stand = vi.hoisted(() => (name: string) => (props: SectionProps) => {
+const stand = vi.hoisted(() => (name: string) => (props: SectionProps & { onOpenRankings?: (id?: string) => void; initialRanking?: { customerId?: string } }) => {
   received.props[name] = props;
   return (
     <section>
@@ -25,7 +25,12 @@ const stand = vi.hoisted(() => (name: string) => (props: SectionProps) => {
       <p>{`${name} for ${props.account.fullName}`}</p>
       <button onClick={() => props.onOpenOrder('o-7')}>{`Open order from ${name}`}</button>
       <button onClick={() => props.onOpenSales({ preset: 'month', tab: 'transactions' })}>{`Open sales from ${name}`}</button>
+      {name === 'Dashboard' && <>
+        <button onClick={() => props.onOpenRankings()}>View all top customers</button>
+        <button onClick={() => props.onOpenRankings('c1')}>Open ranked customer</button>
+      </>}
       <p>{`${name} view ${JSON.stringify((props as { initialView?: unknown }).initialView ?? null)}`}</p>
+      {name === 'Customers' && <p>{`Rankings ${JSON.stringify(props.initialRanking ?? null)}`}</p>}
       <button onClick={() => props.onNotice(`${name} notice`)}>{`Notify from ${name}`}</button>
       <button onClick={() => props.onError(new Error(`${name} failed`))}>{`Fail from ${name}`}</button>
     </section>
@@ -148,6 +153,18 @@ describe('role-filtered navigation', () => {
 });
 
 describe('section pages', () => {
+  it('opens the rankings and a ranked profile from Dashboard, and the directory from Shop', async () => {
+    await signedInAs(admin);
+    go('Dashboard');
+    fireEvent.click(await screen.findByRole('button', { name: 'View all top customers' }));
+    expect(await screen.findByText('Rankings {}')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Back' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Open ranked customer' }));
+    expect(await screen.findByText('Rankings {"customerId":"c1"}')).toBeTruthy();
+    go('Customers');
+    expect(await screen.findByText('Rankings null')).toBeTruthy();
+  });
+
   const staffPages: Array<[nav: string, heading: string]> = [
     ['Daily report', 'Daily report page'], ['Customers', 'Customers page'], ['Expenses', 'Expenses page'],
     ['Machines', 'Machines page'], ['Inventory', 'Inventory page'],

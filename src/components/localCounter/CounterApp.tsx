@@ -83,6 +83,7 @@ export const CounterApp = () => {
   const [catalogue, setCatalogue] = useState<CounterCatalogue | null>(null);
   const [page, setPage] = useState<Page>('order');
   const [salesView, setSalesView] = useState<SalesView | null>(null);
+  const [customerRanking, setCustomerRanking] = useState<{ customerId?: string }>();
   /** The screens visited before this one, newest last, for the Back button. */
   const [trail, setTrail] = useState<Page[]>([]);
   const [error, setError] = useState('');
@@ -352,6 +353,7 @@ export const CounterApp = () => {
   /** Shows a page and remembers the one being left, so Back can return to it. */
   const navigate = (next: Page) => { setSalesView(null); setTrail(current => pushTrail(current, page, next)); setPage(next); };
   const openSales = (view: SalesView) => { navigate('sales'); setSalesView(view); };
+  const openRankings = (customerId?: string) => { setCustomerRanking({ customerId }); navigate('customers'); };
   /** Moves to a page, doing whatever that page needs loaded first. */
   const arrive = (destination: Destination) => {
     if (destination === 'lock') { void logout(); return; }
@@ -362,6 +364,7 @@ export const CounterApp = () => {
   /** The order being taken stays as it is while other pages are open (and across Lock) until it is saved or cleared. */
   const leaveTo = (destination: Destination) => {
     if (destination === 'order' && page === 'order') return;
+    if (destination === 'customers') setCustomerRanking(undefined);
     arrive(destination);
   };
   /** The screen Back returns to: the newest one visited that can still be shown. */
@@ -431,10 +434,10 @@ export const CounterApp = () => {
     {page === 'orders' && <OrdersPage query={orderList.query} onQuery={orderList.setQuery} segment={orderList.segment} onSegment={orderList.setSegment} today={orderList.today} counts={orderList.counts} results={orderList.results} loading={orderList.loading} hasMore={orderList.hasMore} onLoadMore={orderList.loadMore} isAdmin={admin} onOpen={id => void openOrder(id)} onCustomer={showCustomer} onPreviewBill={(orderId, orderNumber) => void previewSaved({ orderId, orderNumber })} onTrash={(id, number) => void trash(id, number)} onRequestTrash={(id, number, reason) => void trash(id, number, reason)} busy={busy} />}
     {page === 'detail' && saved && <OrderPage key={saved.orderId} order={saved} isAdmin={admin} catalogue={catalogue} busy={busy || reprintBusy} backLabel={origin.label} onBack={() => arrive(origin.page)} onOrder={replaceOrder} onError={reportError} onNotice={setNotice} onCustomer={showCustomer} onReprintBill={() => void reprint(saved.orderId, 'bill')} onPreviewBill={() => void previewSaved(saved)} onReprintTags={() => void reprint(saved.orderId, 'tags', saved.pieces.filter(piece => piece.tagged).map(piece => piece.shortId))} onOpenPrints={() => { void refreshJobs(saved.orderId); navigate('prints'); }} onTrash={() => void trash(saved.orderId, saved.orderNumber)} onRequestTrash={reason => void trash(saved.orderId, saved.orderNumber, reason)} />}
     {showing('admin') && <CounterAdmin catalogue={catalogue} onCatalogue={setCatalogue} printers={printers} onReloadPrinters={openPrinterSettings} onError={reportError} onNotice={setNotice} onRestoreStaged={() => setRestoreStaged(true)} />}
-    {showing('dashboard') && <DashboardPage {...sectionProps} />}
+    {showing('dashboard') && <DashboardPage {...sectionProps} onOpenRankings={openRankings} />}
     {showing('sales') && <SalesPage {...sectionProps} initialView={salesView} />}
     {showing('report') && <DailyReportPage {...sectionProps} />}
-    {showing('customers') && <CustomersPage {...sectionProps} />}
+    {showing('customers') && <CustomersPage key={customerRanking ? 'rankings' : 'directory'} {...sectionProps} initialRanking={customerRanking} />}
     {showing('expenses') && <ExpensesPage {...sectionProps} />}
     {showing('inventory') && <InventoryPage {...sectionProps} />}
     {showing('machines') && <MachinesPage {...sectionProps} />}

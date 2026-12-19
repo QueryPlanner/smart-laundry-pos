@@ -5,9 +5,10 @@
 //! values in `counter_audit` and runs as one transaction. Money is whole paise at the API edge and
 //! rupees (REAL) in the legacy tables, converted in exactly one place per table.
 
-use chrono::{Duration, NaiveDate, Utc};
+use chrono::{Datelike, Duration, Months, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
+use std::collections::BTreeMap;
 use tauri::State;
 use uuid::Uuid;
 
@@ -226,10 +227,13 @@ pub struct CustomerRow {
     pub customer_type: String,
     pub notes: Option<String>,
     pub created_at: String,
-    /// Every order for this customer, cancelled ones included.
+    /// Orders in the selected period, excluding cancelled and trashed bills.
     pub order_count: i64,
-    /// Total billed in paise; cancelled orders are not billed.
+    /// Amount billed in the selected period, in paise.
     pub billed_minor: i64,
+    /// Unvoided payments received in the selected period, in paise.
+    pub spent_minor: i64,
+    /// Most recent valid order, regardless of the selected period.
     pub last_order_at: Option<String>,
     /// True when the owner has set an automatic discount for this customer.
     pub has_discount_rule: bool,
@@ -242,17 +246,55 @@ pub struct CustomerDetail {
     pub recent_orders: Vec<OrderSummary>,
 }
 
-/// Orders belonging to customer `c`: linked by id, or (older rows with no link) by phone number.
-const OWN_ORDER: &str =
-    "(o.trashed_at IS NULL AND (o.customer_id=c.id OR (o.customer_id IS NULL AND o.customer_phone=c.phone)))";
-const NOT_CANCELLED: &str = "o.status<>'cancelled'";
+/// Prefer the saved customer ID. For older unlinked orders, a shared phone also needs a name match.
+const OWN_ORDER: &str = "(o.trashed_at IS NULL AND (o.customer_id=c.id OR (
+    o.customer_id IS NULL AND o.customer_phone=c.phone AND (
+        NOT EXISTS(SELECT 1 FROM customers other WHERE other.phone=c.phone AND other.id<>c.id)
+        OR EXISTS(SELECT 1 FROM legacy_owners owner WHERE owner.order_id=o.id AND owner.customer_id=c.id)
+    )
+)))";
+const LEGACY_OWNERS: &str = "WITH legacy_owners(order_id,customer_id) AS MATERIALIZED (
+    SELECT key,value FROM json_each(?1)
+)";
+const VALID_ORDER: &str = "o.status<>'cancelled'";
+const ORDER_PERIOD: &str = "(?2 IS NULL OR date(o.received_at,'+330 minutes') BETWEEN ?2 AND ?3)";
+const PAYMENT_PERIOD: &str = "(?2 IS NULL OR date(p.recorded_at,'+330 minutes') BETWEEN ?2 AND ?3)";
+
+/// Resolve unlinked orders on shared phones in the caller's transaction, using the same name
+/// normalization as customer lookup. SQL handles explicit IDs and single-customer phones.
+async fn legacy_shared_phone_owners(
+    conn: &mut sqlx::SqliteConnection,
+    customer_id: Option<&str>,
+) -> Result<String, String> {
+    let candidates: Vec<(String, String, String, String)> = sqlx::query_as(
+        "SELECT o.id,o.customer_name,c.id,c.name FROM orders o JOIN customers c ON c.phone=o.customer_phone
+         WHERE o.customer_id IS NULL AND o.trashed_at IS NULL
+         AND (?1 IS NULL OR c.phone=(SELECT phone FROM customers WHERE id=?1))
+         AND EXISTS(SELECT 1 FROM customers other WHERE other.phone=c.phone AND other.id<>c.id)
+         ORDER BY o.id,c.created_at,c.id",
+    )
+    .bind(customer_id)
+    .fetch_all(conn)
+    .await
+    .map_err(db_err)?;
+    let mut owners = BTreeMap::new();
+    for (order_id, recorded_name, candidate_id, candidate_name) in candidates {
+        if name_key(&recorded_name) == name_key(&candidate_name) {
+            owners.entry(order_id).or_insert(candidate_id);
+        }
+    }
+    Ok(serde_json::json!(owners).to_string())
+}
 
 fn customer_select(filter: &str) -> String {
     format!(
         "SELECT c.id,c.customer_code,c.name,c.phone,c.alternate_phone,c.address,c.customer_type,c.notes,c.created_at,\
-         (SELECT COUNT(*) FROM orders o WHERE {OWN_ORDER}) AS order_count,\
-         (SELECT COALESCE(SUM(CAST(ROUND(o.total_amount*100) AS INTEGER)),0) FROM orders o WHERE {OWN_ORDER} AND {NOT_CANCELLED}) AS billed_minor,\
-         (SELECT MAX(o.received_at) FROM orders o WHERE {OWN_ORDER}) AS last_order_at,\
+         (SELECT COUNT(*) FROM orders o WHERE {OWN_ORDER} AND {VALID_ORDER} AND {ORDER_PERIOD}) AS order_count,\
+         (SELECT COALESCE(SUM(CAST(ROUND(o.total_amount*100) AS INTEGER)),0) FROM orders o WHERE {OWN_ORDER} AND {VALID_ORDER} AND {ORDER_PERIOD}) AS billed_minor,\
+         (SELECT COALESCE(SUM(CAST(ROUND(p.amount*100) AS INTEGER)),0) FROM orders o JOIN payments p ON p.order_id=o.id \
+          WHERE {OWN_ORDER} AND {VALID_ORDER} AND p.voided_at IS NULL AND {PAYMENT_PERIOD}) AS spent_minor,\
+         (SELECT strftime('%Y-%m-%dT%H:%M:%fZ',o.received_at) FROM orders o WHERE {OWN_ORDER} AND {VALID_ORDER} \
+          ORDER BY julianday(o.received_at) DESC,o.id LIMIT 1) AS last_order_at,\
          EXISTS(SELECT 1 FROM counter_discounts d WHERE d.customer_id=c.id) AS has_discount_rule \
          FROM customers c {filter}"
     )
@@ -271,6 +313,7 @@ fn customer_row(row: &sqlx::sqlite::SqliteRow) -> Result<CustomerRow, String> {
         created_at: row.try_get("created_at").map_err(db_err)?,
         order_count: row.try_get("order_count").map_err(db_err)?,
         billed_minor: row.try_get("billed_minor").map_err(db_err)?,
+        spent_minor: row.try_get("spent_minor").map_err(db_err)?,
         last_order_at: row.try_get("last_order_at").map_err(db_err)?,
         has_discount_rule: row.try_get::<i64, _>("has_discount_rule").map_err(db_err)? == 1,
     })
@@ -280,7 +323,20 @@ async fn customer_in(
     conn: &mut sqlx::SqliteConnection,
     id: &str,
 ) -> Result<Option<CustomerRow>, String> {
-    let row = sqlx::query(&customer_select("WHERE c.id=?"))
+    let owners = legacy_shared_phone_owners(conn, Some(id)).await?;
+    customer_with_legacy_owners(conn, id, &owners).await
+}
+
+async fn customer_with_legacy_owners(
+    conn: &mut sqlx::SqliteConnection,
+    id: &str,
+    owners: &str,
+) -> Result<Option<CustomerRow>, String> {
+    let sql = format!("{LEGACY_OWNERS} {}", customer_select("WHERE c.id=?4"));
+    let row = sqlx::query(&sql)
+        .bind(owners)
+        .bind(Option::<String>::None)
+        .bind(Option::<String>::None)
         .bind(id)
         .fetch_optional(conn)
         .await
@@ -298,10 +354,33 @@ enum CustomerSort {
 }
 
 #[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum CustomerPeriod {
+    #[default]
+    AllTime,
+    ThisMonth,
+    LastThreeMonths,
+    ThisYear,
+}
+
+impl CustomerPeriod {
+    fn first_day(&self, today: NaiveDate) -> Option<NaiveDate> {
+        let month_start = today - Duration::days(i64::from(today.day0()));
+        match self {
+            Self::AllTime => None,
+            Self::ThisMonth => Some(month_start),
+            Self::LastThreeMonths => Some(month_start - Months::new(2)),
+            Self::ThisYear => Some(today - Duration::days(i64::from(today.ordinal0()))),
+        }
+    }
+}
+
+#[derive(Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct CustomerListFilter {
     sort: CustomerSort,
     repeat_only: bool,
+    period: CustomerPeriod,
 }
 
 async fn list_customers(
@@ -311,6 +390,18 @@ async fn list_customers(
     offset: u32,
     limit: u32,
     filter: CustomerListFilter,
+) -> Result<Vec<CustomerRow>, String> {
+    list_customers_on_date(db, session, search, offset, limit, filter, shop_today()).await
+}
+
+async fn list_customers_on_date(
+    db: &DatabaseState,
+    session: &CounterSession,
+    search: &str,
+    offset: u32,
+    limit: u32,
+    filter: CustomerListFilter,
+    today: NaiveDate,
 ) -> Result<Vec<CustomerRow>, String> {
     require_actor(session)?;
     if !(1..=MAX_PAGE).contains(&limit) {
@@ -332,30 +423,40 @@ async fn list_customers(
     } else {
         text.clone()
     };
-    let ranking = match filter.sort {
-        CustomerSort::Name => String::new(),
-        CustomerSort::Top => "billed_minor DESC, ".to_string(),
-        CustomerSort::MostOrders => {
-            format!("(SELECT COUNT(*) FROM orders o WHERE {OWN_ORDER} AND {NOT_CANCELLED}) DESC, ")
-        }
+    let rank = match filter.sort {
+        CustomerSort::Name => "",
+        CustomerSort::Top => "spent_minor DESC, ",
+        CustomerSort::MostOrders => "order_count DESC, ",
     };
-    // The second qualifying order is enough to identify a repeat customer.
-    let sql = customer_select(&format!(
-        "WHERE (?1='' OR c.name LIKE ?2 ESCAPE '\\' OR c.customer_code LIKE ?2 ESCAPE '\\' \
-         OR c.phone LIKE ?3 ESCAPE '\\' OR c.alternate_phone LIKE ?3 ESCAPE '\\') \
-         AND (?6=0 OR EXISTS(SELECT 1 FROM orders o WHERE {OWN_ORDER} AND {NOT_CANCELLED} LIMIT 1 OFFSET 1)) \
-         ORDER BY {ranking}c.name COLLATE NOCASE,c.created_at,c.id LIMIT ?4 OFFSET ?5",
-    ));
+    let eligible = match (filter.repeat_only, filter.sort) {
+        (true, _) => "WHERE order_count >= 2",
+        (false, CustomerSort::Top) => "WHERE spent_minor > 0",
+        (false, CustomerSort::MostOrders) => "WHERE order_count > 0",
+        (false, CustomerSort::Name) => "",
+    };
+    let customers = customer_select(
+        "WHERE (?4='' OR c.name LIKE ?5 ESCAPE '\\' OR c.customer_code LIKE ?5 ESCAPE '\\' \
+         OR c.phone LIKE ?6 ESCAPE '\\' OR c.alternate_phone LIKE ?6 ESCAPE '\\')",
+    );
+    let sql = format!(
+        "{LEGACY_OWNERS} SELECT * FROM ({customers}) {eligible}
+         ORDER BY {rank}name COLLATE NOCASE,created_at,id LIMIT ?7 OFFSET ?8",
+    );
+    let mut tx = db.writer_pool()?.begin().await.map_err(db_err)?;
+    let owners = legacy_shared_phone_owners(&mut tx, None).await?;
     let rows = sqlx::query(&sql)
+        .bind(owners)
+        .bind(filter.period.first_day(today).map(date_text))
+        .bind(date_text(today))
         .bind(query)
         .bind(text)
         .bind(phone)
         .bind(i64::from(limit))
         .bind(i64::from(offset))
-        .bind(filter.repeat_only)
-        .fetch_all(db.writer_pool()?)
+        .fetch_all(&mut *tx)
         .await
         .map_err(db_err)?;
+    tx.commit().await.map_err(db_err)?;
     rows.iter().map(customer_row).collect()
 }
 
@@ -365,12 +466,14 @@ pub async fn get_customer(
     customer_id: &str,
 ) -> Result<Option<CustomerDetail>, String> {
     require_actor(session)?;
-    let mut conn = db.writer_pool()?.acquire().await.map_err(db_err)?;
-    let Some(customer) = customer_in(&mut conn, customer_id).await? else {
+    let mut tx = db.writer_pool()?.begin().await.map_err(db_err)?;
+    let owners = legacy_shared_phone_owners(&mut tx, Some(customer_id)).await?;
+    let Some(customer) = customer_with_legacy_owners(&mut tx, customer_id, &owners).await? else {
+        tx.commit().await.map_err(db_err)?;
         return Ok(None);
     };
-    let rows = sqlx::query(
-        "SELECT o.id,o.order_number,o.customer_name,o.customer_phone,o.status,o.received_at,o.expected_ready_at,o.total_amount,\
+    let rows = sqlx::query(&format!(
+        "{LEGACY_OWNERS} SELECT o.id,o.order_number,o.customer_name,o.customer_phone,o.status,o.received_at,o.expected_ready_at,o.total_amount,\
          COALESCE((SELECT SUM(p.amount) FROM payments p WHERE p.order_id=o.id AND p.voided_at IS NULL),0.0) AS paid,\
          COALESCE((SELECT COUNT(*) FROM order_pieces p WHERE p.order_id=o.id),0) AS pieces,\
          COALESCE((SELECT COUNT(*) FROM order_pieces p WHERE p.order_id=o.id AND p.tagged=0),0) AS untagged,\
@@ -378,15 +481,16 @@ pub async fn get_customer(
          (SELECT COUNT(*) FROM piece_matches pm WHERE pm.order_id=o.id AND pm.stage='collection') AS handed_over,\
          COALESCE((SELECT group_concat(t,', ') FROM (SELECT CAST(ROUND(i.quantity) AS INTEGER)||' '||i.item_name||' · '||i.service_name AS t FROM order_items i WHERE i.order_id=o.id ORDER BY i.created_at,i.rowid)),'') AS items_text,\
          CASE WHEN o.status IN ('received','washing','drying','ironing','quality_check','packing') AND CAST(strftime('%s',o.expected_ready_at) AS INTEGER) < CAST(strftime('%s','now') AS INTEGER) THEN 1 ELSE 0 END AS overdue \
-         FROM orders o WHERE o.trashed_at IS NULL AND (o.customer_id=?1 OR (o.customer_id IS NULL AND o.customer_phone=?2)) \
+         FROM customers c JOIN orders o ON {OWN_ORDER} WHERE c.id=?2 \
          ORDER BY o.created_at DESC LIMIT ?3",
-    )
+    ))
+    .bind(owners)
     .bind(customer_id)
-    .bind(&customer.phone)
     .bind(RECENT_ORDERS)
-    .fetch_all(&mut *conn)
+    .fetch_all(&mut *tx)
     .await
     .map_err(db_err)?;
+    tx.commit().await.map_err(db_err)?;
     let recent_orders = rows
         .iter()
         .map(|r| {
@@ -1623,6 +1727,19 @@ mod office_tests {
         id
     }
 
+    async fn insert_customer_payment(
+        fixture: &Fixture,
+        order_id: &str,
+        id: &str,
+        amount: f64,
+        at: &str,
+        voided_at: Option<&str>,
+    ) {
+        sqlx::query("INSERT INTO payments(id,order_id,amount,method,recorded_at,recorded_by,voided_at,created_at,updated_at,origin_device_id) VALUES(?1,?2,?3,'cash',?4,?5,?6,?4,?4,'test')")
+            .bind(id).bind(order_id).bind(amount).bind(at).bind(&fixture.staff_id).bind(voided_at)
+            .execute(fixture.db.writer_pool().unwrap()).await.unwrap();
+    }
+
     async fn audit_rows(db: &DatabaseState, action: &str) -> Vec<serde_json::Value> {
         let rows: Vec<String> = sqlx::query_scalar(
             "SELECT details_json FROM counter_audit WHERE action=? ORDER BY created_at,id",
@@ -2131,13 +2248,13 @@ mod office_tests {
                 ["Priya Shah", "Rahul Patil", "Zed 100% _x"]
             );
             let r = all.iter().find(|c| c.id == rahul.id).unwrap();
-            assert_eq!(r.order_count, 4, "cancelled orders still count as orders");
+            assert_eq!(r.order_count, 3, "cancelled orders do not count");
             assert_eq!(
                 r.billed_minor,
                 25_050 + 10_000 + 4_999,
                 "cancelled orders are not billed"
             );
-            assert_eq!(r.last_order_at.as_deref(), Some("2026-03-01T10:00:00.000Z"));
+            assert_eq!(r.last_order_at.as_deref(), Some("2026-02-01T10:00:00.000Z"));
             let p = all.iter().find(|c| c.id == priya.id).unwrap();
             assert_eq!((p.order_count, p.billed_minor), (1, 1_000));
             let i = all.iter().find(|c| c.id == idle.id).unwrap();
@@ -2262,41 +2379,46 @@ mod office_tests {
             let f = fixture().await;
             let at = "2026-01-02T10:00:00.000Z";
             let ready = "ready";
-            type OrderSample = (f64, &'static str, bool);
+            type OrderSample = (f64, f64, &'static str, bool);
             let examples: [(_, _, _, &[OrderSample]); 6] = [
                 (
                     "tie-z",
                     "Asha Shah",
                     "9000000001",
-                    &[(100.0, ready, false); 2],
+                    &[(150.0, 60.0, ready, false); 2],
                 ),
                 (
                     "tie-a",
                     "asha shah",
                     "9000000002",
-                    &[(100.0, ready, false); 2],
+                    &[(100.0, 60.0, ready, false); 2],
                 ),
-                ("zoe", "Zoe Shah", "9000000003", &[(200.0, ready, false); 2]),
+                (
+                    "zoe",
+                    "Zoe Shah",
+                    "9000000003",
+                    &[(200.0, 180.0, ready, false); 2],
+                ),
                 (
                     "zara",
                     "Zara Shah",
                     "9000000006",
-                    &[(10.0, ready, false); 3],
+                    &[(10.0, 0.0, ready, false); 3],
                 ),
                 (
                     "mira",
                     "Mira Neal",
                     "9000000004",
-                    &[(350.0, ready, false); 2],
+                    &[(350.0, 110.0, ready, false); 2],
                 ),
                 (
                     "blair",
                     "Blair Shah",
                     "9000000005",
                     &[
-                        (900.0, ready, false),
-                        (1100.0, "cancelled", false),
-                        (1200.0, ready, true),
+                        (900.0, 0.0, ready, false),
+                        (1100.0, 1100.0, "cancelled", false),
+                        (1200.0, 1200.0, ready, true),
                     ],
                 ),
             ];
@@ -2311,7 +2433,7 @@ mod office_tests {
                     .execute(f.db.writer_pool().unwrap())
                     .await
                     .unwrap();
-                for (index, &(total, status, trashed)) in orders.iter().enumerate() {
+                for (index, &(total, paid, status, trashed)) in orders.iter().enumerate() {
                     let order_id = insert_order(
                         &f.db,
                         &format!("{id}-{index}"),
@@ -2323,6 +2445,17 @@ mod office_tests {
                         at,
                     )
                     .await;
+                    if paid > 0.0 {
+                        insert_customer_payment(
+                            &f,
+                            &order_id,
+                            &format!("pay-{order_id}"),
+                            paid,
+                            at,
+                            None,
+                        )
+                        .await;
+                    }
                     if trashed {
                         sqlx::query("UPDATE orders SET trashed_at=? WHERE id=?")
                             .bind(at)
@@ -2341,17 +2474,15 @@ mod office_tests {
                 2,
                 CustomerListFilter {
                     sort: CustomerSort::Top,
-                    repeat_only: false,
+                    ..Default::default()
                 },
             )
             .await
             .unwrap();
-            assert_eq!(top[0].id, "blair");
-            assert_eq!(
-                top[0].order_count, 2,
-                "the visible count includes cancelled orders"
-            );
-            assert_eq!(top[0].billed_minor, 90_000);
+            assert_eq!(top[0].id, "zoe");
+            assert_eq!(top[0].order_count, 2);
+            assert_eq!(top[0].billed_minor, 40_000);
+            assert_eq!(top[0].spent_minor, 36_000);
             assert_eq!(top[1].id, "mira");
             for (offset, expected) in [(0, "zoe"), (1, "tie-a"), (2, "tie-z"), (3, "zara")] {
                 let page = list_customers(
@@ -2363,6 +2494,7 @@ mod office_tests {
                     CustomerListFilter {
                         sort: CustomerSort::Top,
                         repeat_only: true,
+                        ..Default::default()
                     },
                 )
                 .await
@@ -2378,7 +2510,7 @@ mod office_tests {
                 10,
                 CustomerListFilter {
                     sort: CustomerSort::MostOrders,
-                    repeat_only: false,
+                    ..Default::default()
                 },
             )
             .await
@@ -2389,6 +2521,240 @@ mod office_tests {
                     .map(|c| c.id.as_str())
                     .collect::<Vec<_>>(),
                 ["zara", "tie-a", "tie-z", "zoe", "blair"]
+            );
+            assert_eq!(by_frequency[4].order_count, 1);
+            assert_eq!(by_frequency[4].spent_minor, 0);
+        });
+    }
+
+    #[test]
+    fn customer_periods_filter_orders_and_retained_payments_on_their_own_shop_days() {
+        run(async {
+            let f = fixture().await;
+            let customer = create_customer(&f.db, &f.staff, customer("Priya", "9123456789"))
+                .await
+                .unwrap();
+            let march = insert_order(
+                &f.db,
+                "MAR-1",
+                Some(&customer.id),
+                &customer.phone,
+                "ready",
+                500.0,
+                &f.staff_id,
+                "2026-03-04 18:00:00",
+            )
+            .await;
+            let february = insert_order(
+                &f.db,
+                "FEB-1",
+                None,
+                &customer.phone,
+                "ready",
+                300.0,
+                &f.staff_id,
+                "2026-02-12T06:00:00+00:00",
+            )
+            .await;
+            let december = insert_order(
+                &f.db,
+                "DEC-1",
+                Some(&customer.id),
+                &customer.phone,
+                "ready",
+                500.0,
+                &f.staff_id,
+                "2025-12-03T10:00:00Z",
+            )
+            .await;
+            insert_customer_payment(
+                &f,
+                &december,
+                "mar-cash",
+                100.235,
+                "2026-02-28T18:30:00Z",
+                None,
+            )
+            .await;
+            insert_customer_payment(
+                &f,
+                &february,
+                "mar-upi",
+                50.0,
+                "2026-03-01T00:05:00+05:30",
+                None,
+            )
+            .await;
+            insert_customer_payment(&f, &february, "feb-cash", 75.0, "2026-02-28 18:29:59", None)
+                .await;
+            insert_customer_payment(
+                &f,
+                &december,
+                "dec-cash",
+                90.0,
+                "2025-12-04T10:00:00Z",
+                None,
+            )
+            .await;
+            insert_customer_payment(
+                &f,
+                &march,
+                "mar-voided",
+                25.0,
+                "2026-03-05T10:00:00Z",
+                Some("2026-04-01T14:00:00Z"),
+            )
+            .await;
+            let today = ymd((2026, 3, 15));
+            for (period, order_count, billed, spent) in [
+                (CustomerPeriod::ThisMonth, 1, 50_000, 15_024),
+                (CustomerPeriod::LastThreeMonths, 2, 80_000, 22_524),
+                (CustomerPeriod::ThisYear, 2, 80_000, 22_524),
+                (CustomerPeriod::AllTime, 3, 130_000, 31_524),
+            ] {
+                let rows = list_customers_on_date(
+                    &f.db,
+                    &f.staff,
+                    "",
+                    0,
+                    1,
+                    CustomerListFilter {
+                        sort: CustomerSort::Top,
+                        period,
+                        ..Default::default()
+                    },
+                    today,
+                )
+                .await
+                .unwrap();
+                assert_eq!(rows.len(), 1);
+                let row = &rows[0];
+                assert_eq!(
+                    (row.order_count, row.billed_minor, row.spent_minor),
+                    (order_count, billed, spent)
+                );
+                assert_eq!(
+                    row.last_order_at.as_deref(),
+                    Some("2026-03-04T18:00:00.000Z")
+                );
+            }
+            let repeat = list_customers_on_date(
+                &f.db,
+                &f.staff,
+                "",
+                0,
+                1,
+                CustomerListFilter {
+                    sort: CustomerSort::Top,
+                    repeat_only: true,
+                    period: CustomerPeriod::ThisMonth,
+                },
+                today,
+            )
+            .await
+            .unwrap();
+            assert!(repeat.is_empty());
+            let profile = get_customer(&f.db, &f.staff, &customer.id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                (profile.customer.order_count, profile.customer.spent_minor),
+                (3, 31_524)
+            );
+            assert!(profile
+                .recent_orders
+                .iter()
+                .any(|order| order.id == february));
+            let january = ymd((2026, 1, 10));
+            assert_eq!(
+                CustomerPeriod::LastThreeMonths.first_day(january),
+                Some(ymd((2025, 11, 1)))
+            );
+            assert_eq!(
+                CustomerPeriod::ThisYear.first_day(january),
+                Some(ymd((2026, 1, 1)))
+            );
+        });
+    }
+
+    #[test]
+    fn shared_phone_does_not_duplicate_legacy_orders_or_spending() {
+        run(async {
+            let f = fixture().await;
+            let elodie = create_customer(&f.db, &f.staff, customer("Élodie Dutt", "9876543210"))
+                .await
+                .unwrap();
+            let rahul = create_customer(&f.db, &f.staff, customer("Rahul", "9876543210"))
+                .await
+                .unwrap();
+            let at = "2026-01-01T10:00:00Z";
+            for (number, customer_id, recorded_name, payment) in [
+                ("LEGACY", None, "  éLODIE\u{2003}  DUTT ", 120.0),
+                ("UNMATCHED", None, "Walk-in", 80.0),
+                ("LINKED", Some(rahul.id.as_str()), "Élodie Dutt", 50.0),
+            ] {
+                let order_id = insert_order(
+                    &f.db,
+                    number,
+                    customer_id,
+                    &elodie.phone,
+                    "ready",
+                    200.0,
+                    &f.staff_id,
+                    at,
+                )
+                .await;
+                sqlx::query("UPDATE orders SET customer_name=? WHERE id=?")
+                    .bind(recorded_name)
+                    .bind(&order_id)
+                    .execute(f.db.writer_pool().unwrap())
+                    .await
+                    .unwrap();
+                insert_customer_payment(&f, &order_id, number, payment, at, None).await;
+            }
+            let rows = list_customers(
+                &f.db,
+                &f.staff,
+                "",
+                0,
+                10,
+                CustomerListFilter {
+                    sort: CustomerSort::Top,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                rows.iter()
+                    .map(|row| (row.id.as_str(), row.order_count, row.spent_minor))
+                    .collect::<Vec<_>>(),
+                [
+                    (elodie.id.as_str(), 1, 12_000),
+                    (rahul.id.as_str(), 1, 5_000)
+                ]
+            );
+            for (id, number) in [(&elodie.id, "LEGACY"), (&rahul.id, "LINKED")] {
+                let profile = get_customer(&f.db, &f.staff, id).await.unwrap().unwrap();
+                assert_eq!(profile.recent_orders.len(), 1);
+                assert_eq!(profile.recent_orders[0].order_number, number);
+            }
+            let same_phone =
+                create_customer(&f.db, &f.staff, customer("Other customer", &elodie.phone))
+                    .await
+                    .unwrap();
+            assert!(get_customer(&f.db, &f.staff, &same_phone.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .recent_orders
+                .is_empty());
+            assert!(
+                delete_customer(&f.db, &f.admin, &same_phone.id, "Duplicate contact")
+                    .await
+                    .unwrap_err()
+                    .contains("has 3 order(s)")
             );
         });
     }

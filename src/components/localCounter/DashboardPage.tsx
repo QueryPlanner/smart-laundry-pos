@@ -1,17 +1,24 @@
 import { useEffect, useState } from 'react';
 import { Button } from '@/components/ui/button';
 import { getDashboardOverview, getSalesSeries, type DashboardOverview, type SalesSeries } from '@/lib/localFirst/insights';
+import { listOfficeCustomers, type OfficeCustomer } from '@/lib/localFirst/office';
 import { formatDay, formatShopDateTime, lastDaysRange } from '@/lib/localFirst/salesRange';
 import { EmptyState, PageHeader, StatCard, count, money } from './ui';
 import { OrderLink, StatusBadge } from './InsightParts';
 import { SalesChart } from './SalesChart';
+import { formatShopDate } from './officeFormat';
 import type { SectionProps } from './sections';
 
 const GRAPH_DAYS = 14;
+const TOP_CUSTOMERS = 5;
+interface DashboardPageProps extends SectionProps {
+  onOpenRankings: (customerId?: string) => void;
+}
 /** Today at a glance: the day's and month's figures, a 14-day graph and the latest orders. */
-export const DashboardPage = ({ onError, onOpenOrder, onOpenSales }: SectionProps) => {
+export const DashboardPage = ({ onError, onOpenOrder, onOpenSales, onOpenRankings }: DashboardPageProps) => {
   const [overview, setOverview] = useState<DashboardOverview | null>(null);
   const [series, setSeries] = useState<SalesSeries | null>(null);
+  const [topCustomers, setTopCustomers] = useState<OfficeCustomer[] | null>(null);
   const [tick, setTick] = useState(0);
 
   useEffect(() => {
@@ -21,6 +28,14 @@ export const DashboardPage = ({ onError, onOpenOrder, onOpenSales }: SectionProp
       const graph = await getSalesSeries(lastDaysRange(loaded.todayDate, GRAPH_DAYS), 'day');
       if (live) { setOverview(loaded); setSeries(graph); }
     })().catch(error => { if (live) onError(error); });
+    return () => { live = false; };
+  }, [tick, onError]);
+
+  useEffect(() => {
+    let live = true;
+    void listOfficeCustomers('', 0, TOP_CUSTOMERS, { sort: 'top' }).then(customers => {
+      if (live) setTopCustomers(customers);
+    }).catch(error => { if (live) onError(error); });
     return () => { live = false; };
   }, [tick, onError]);
 
@@ -64,6 +79,29 @@ export const DashboardPage = ({ onError, onOpenOrder, onOpenSales }: SectionProp
           tone={profit < 0 ? 'bad' : 'good'}
         />
       </div>
+
+      <section className="counter-panel" aria-labelledby="dashboard-top-customers">
+        <div className="counter-form-row justify-between">
+          <h2 id="dashboard-top-customers" className="counter-subhead">Top customers</h2>
+          <Button variant="outline" onClick={() => onOpenRankings()}>View all</Button>
+        </div>
+        {topCustomers === null ? null : topCustomers.length === 0 ? <EmptyState>No customer payments yet.</EmptyState> : (
+          <div className="counter-table-wrap">
+            <table className="counter-table">
+              <thead><tr><th className="num">Rank</th><th>Customer</th><th className="num">Orders</th><th className="num">Total spent</th><th>Last visit</th></tr></thead>
+              <tbody>{topCustomers.map((customer, index) => (
+                <tr key={customer.id}>
+                  <td className="num">{index + 1}</td>
+                  <td><button type="button" className="counter-link-button" onClick={() => onOpenRankings(customer.id)}>{customer.name}</button></td>
+                  <td className="num">{customer.orderCount}</td>
+                  <td className="num">{money(customer.spentMinor)}</td>
+                  <td>{formatShopDate(customer.lastOrderAt)}</td>
+                </tr>
+              ))}</tbody>
+            </table>
+          </div>
+        )}
+      </section>
 
       <section className="counter-panel">
         <h2 className="counter-subhead">Last {GRAPH_DAYS} days</h2>
