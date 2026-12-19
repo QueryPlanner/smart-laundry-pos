@@ -4332,12 +4332,15 @@ fn interrupted_restore_compensates_for_corrupt_live_replacement_in_each_phase() 
             let old = unique_sibling_path(&live.path, "restore-original", "db").unwrap();
             fs::rename(&live.path, &old).unwrap();
             let original_pool = connect_reader_pool(&old, 1).await.unwrap();
+            let mut original_connection = original_pool.acquire().await.unwrap();
             let original_marker: String =
                 sqlx::query_scalar("SELECT value FROM app_settings WHERE key = 'restore-marker'")
-                    .fetch_one(&original_pool)
+                    .fetch_one(&mut *original_connection)
                     .await
                     .unwrap();
             assert_eq!(original_marker, "original-before-corrupt-replacement");
+            // Close the underlying file before recovery renames it on Windows.
+            original_connection.close().await.unwrap();
             original_pool.close().await;
             let corrupt_replacement = b"corrupt installed replacement";
             fs::write(&live.path, corrupt_replacement).unwrap();
