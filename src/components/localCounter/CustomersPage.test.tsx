@@ -17,11 +17,11 @@ const admin: CounterAccount = { id: 'a1', fullName: 'Owner', role: 'admin', acti
 const rahul: OfficeCustomer = {
   id: 'c1', customerCode: 'C-1111', name: 'Rahul Patil', phone: '9876543210', alternatePhone: '9123456789',
   address: '12 MG Road', customerType: 'student', notes: 'Prefers starch', createdAt: '2026-01-01T00:00:00Z',
-  orderCount: 2, billedMinor: 123456, lastOrderAt: '2026-01-31T10:00:00.000Z', hasDiscountRule: true,
+  orderCount: 2, billedMinor: 123456, spentMinor: 100000, lastOrderAt: '2026-01-31T10:00:00.000Z', hasDiscountRule: true,
 };
 const priya: OfficeCustomer = {
   id: 'c2', customerCode: 'C-2222', name: 'Priya Shah', phone: '9000000001', alternatePhone: null, address: null,
-  customerType: 'regular', notes: null, createdAt: '2026-01-01T00:00:00Z', orderCount: 0, billedMinor: 0, lastOrderAt: null, hasDiscountRule: false,
+  customerType: 'regular', notes: null, createdAt: '2026-01-01T00:00:00Z', orderCount: 0, billedMinor: 0, spentMinor: 0, lastOrderAt: null, hasDiscountRule: false,
 };
 const firstPage = Array.from({ length: 100 }, (_, index) => ({ ...priya, id: `customer-${index}`, name: `Person ${index}` }));
 const order: CounterOrderSummary = {
@@ -29,9 +29,9 @@ const order: CounterOrderSummary = {
   receivedAt: '2026-01-31T10:00:00.000Z', promisedAt: null, totalMinor: 25000, paidMinor: 10000, balanceMinor: 15000, pieceCount: 3,
 };
 
-const setup = (account: CounterAccount = staff) => {
+const setup = (account: CounterAccount = staff, initialRanking?: { customerId?: string }) => {
   const props = { account, onError: vi.fn(), onNotice: vi.fn(), onOpenOrder: vi.fn() };
-  render(<CustomersPage {...props} />);
+  render(<CustomersPage {...props} initialRanking={initialRanking} />);
   return props;
 };
 const open = async (name: string) => { fireEvent.click(await screen.findByRole('button', { name })); return await screen.findByLabelText('Customer details'); };
@@ -66,7 +66,7 @@ describe('CustomersPage', () => {
     await screen.findByRole('button', { name: 'Rahul Patil' });
     fireEvent.change(screen.getByLabelText('Search customers'), { target: { value: '  zzz ' } });
     await screen.findByText('No customers match those filters.');
-    expect(api.listOfficeCustomers).toHaveBeenLastCalledWith('zzz', 0, 101, { sort: 'name', repeatOnly: false });
+    expect(api.listOfficeCustomers).toHaveBeenLastCalledWith('zzz', 0, 101, { sort: 'name', repeatOnly: false, period: 'allTime' });
   });
 
   it('explains an empty customer book', async () => {
@@ -88,7 +88,7 @@ describe('CustomersPage', () => {
     await screen.findByRole('button', { name: priya.name });
     expect(screen.getByText('Page 2')).toBeTruthy();
     expect((screen.getByRole('button', { name: 'Next page' }) as HTMLButtonElement).disabled).toBe(true);
-    expect(api.listOfficeCustomers).toHaveBeenLastCalledWith('', 100, 101, { sort: 'name', repeatOnly: false });
+    expect(api.listOfficeCustomers).toHaveBeenLastCalledWith('', 100, 101, { sort: 'name', repeatOnly: false, period: 'allTime' });
     fireEvent.click(screen.getByRole('button', { name: 'Previous page' }));
     await screen.findByRole('button', { name: 'Person 99' });
     expect(screen.getByText('Page 1')).toBeTruthy();
@@ -96,9 +96,9 @@ describe('CustomersPage', () => {
 
   it.each([
     { name: 'search', apply: () => fireEvent.change(screen.getByLabelText('Search customers'), { target: { value: ' Shah ' } }), search: 'Shah', sort: 'name', repeatOnly: false },
-    { name: 'sort', apply: () => fireEvent.change(screen.getByLabelText('Sort customers'), { target: { value: 'top' } }), search: '', sort: 'top', repeatOnly: false },
-    { name: 'most orders sort', apply: () => fireEvent.change(screen.getByLabelText('Sort customers'), { target: { value: 'mostOrders' } }), search: '', sort: 'mostOrders', repeatOnly: false },
-    { name: 'repeat filter', apply: () => fireEvent.click(screen.getByRole('checkbox', { name: 'Repeat customers only' })), search: '', sort: 'name', repeatOnly: true },
+    { name: 'highest spenders view', apply: () => fireEvent.click(screen.getByRole('button', { name: 'Highest spenders' })), search: '', sort: 'top', repeatOnly: false },
+    { name: 'most frequent view', apply: () => fireEvent.click(screen.getByRole('button', { name: 'Most frequent' })), search: '', sort: 'mostOrders', repeatOnly: false },
+    { name: 'repeat customers view', apply: () => fireEvent.click(screen.getByRole('button', { name: 'Repeat customers' })), search: '', sort: 'top', repeatOnly: true },
   ])('starts at page one when the $name changes', async ({ apply, search, sort, repeatOnly }) => {
     api.listOfficeCustomers
       .mockResolvedValueOnce([...firstPage, priya])
@@ -108,8 +108,39 @@ describe('CustomersPage', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Next page' }));
     await screen.findByRole('button', { name: priya.name });
     apply();
-    await screen.findByText(repeatOnly || search ? 'No customers match those filters.' : /No customers yet/);
-    expect(api.listOfficeCustomers).toHaveBeenLastCalledWith(search, 0, 101, { sort, repeatOnly });
+    await screen.findByText('No customers match those filters.');
+    expect(api.listOfficeCustomers).toHaveBeenLastCalledWith(search, 0, 101, { sort, repeatOnly, period: 'allTime' });
+  });
+
+  it('opens the requested ranking and profile and displays actual spending', async () => {
+    setup(staff, { customerId: rahul.id });
+    const detail = await screen.findByLabelText('Customer details');
+    expect(within(detail).getByRole('heading', { name: rahul.name })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Highest spenders' }).getAttribute('aria-pressed')).toBe('true');
+    expect((screen.getByLabelText('Period') as HTMLSelectElement).value).toBe('allTime');
+    const row = (await screen.findByRole('button', { name: rahul.name })).closest('tr') as HTMLElement;
+    expect(within(row).getByText('1')).toBeTruthy();
+    expect(within(row).getByText('₹1,000.00')).toBeTruthy();
+    expect(within(row).queryByText('₹1,234.56')).toBeNull();
+    expect(within(detail).getByText('₹1,000.00')).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: 'All customers' }));
+    expect(screen.queryByLabelText('Period')).toBeNull();
+    expect(await screen.findByRole('columnheader', { name: 'Billed' })).toBeTruthy();
+    expect(api.listOfficeCustomers).toHaveBeenLastCalledWith('', 0, 101, { sort: 'name', repeatOnly: false, period: 'allTime' });
+  });
+
+  it('shows rank across pages and refreshes the rankings from page one when the period changes', async () => {
+    api.listOfficeCustomers.mockResolvedValueOnce([...firstPage, rahul]).mockResolvedValueOnce([rahul]);
+    setup(staff, {});
+    fireEvent.click(await screen.findByRole('button', { name: 'Next page' }));
+    const row = (await screen.findByRole('button', { name: rahul.name })).closest('tr') as HTMLElement;
+    expect(within(row).getByText('101')).toBeTruthy();
+    const period = screen.getByLabelText('Period');
+    for (const value of ['thisMonth', 'lastThreeMonths', 'thisYear', 'allTime']) {
+      fireEvent.change(period, { target: { value } });
+      await waitFor(() => expect(api.listOfficeCustomers).toHaveBeenLastCalledWith('', 0, 101, { sort: 'top', repeatOnly: false, period: value }));
+    }
   });
 
   it.each(['success', 'failure'])('ignores a stale search %s after newer results are shown', async (outcome) => {

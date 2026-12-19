@@ -256,6 +256,10 @@ fn customer_list_accepts_both_old_requests_and_repeat_filters_through_ipc() {
                 "counter_list_customers".to_string(),
                 json!({"search": "", "offset": 0, "limit": 101, "filter": {"sort": "mostOrders", "repeatOnly": true}}),
             ),
+            (
+                "counter_list_customers".to_string(),
+                json!({"search": "", "offset": 0, "limit": 101, "filter": {"sort": "top", "repeatOnly": false, "period": "lastThreeMonths"}}),
+            ),
         ],
     );
 
@@ -266,10 +270,17 @@ fn customer_list_accepts_both_old_requests_and_repeat_filters_through_ipc() {
         .expect("the customer list should serialize as an array");
     assert_eq!(customers.len(), 1);
     assert_eq!(customers[0]["name"], "First-time customer");
+    assert_eq!(customers[0]["spentMinor"], 0);
     assert_eq!(
         responses[1]
             .as_ref()
             .expect("repeat filter should be accepted"),
+        &json!([])
+    );
+    assert_eq!(
+        responses[2]
+            .as_ref()
+            .expect("ranking period should be accepted"),
         &json!([])
     );
 }

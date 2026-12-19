@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
-import { createOfficeCustomer, deleteOfficeCustomer, getOfficeCustomer, listOfficeCustomers, updateOfficeCustomer, type CustomerType, type OfficeCustomer, type OfficeCustomerDetail, type OfficeCustomerSort } from '@/lib/localFirst/office';
+import { createOfficeCustomer, deleteOfficeCustomer, getOfficeCustomer, listOfficeCustomers, updateOfficeCustomer, type CustomerType, type OfficeCustomer, type OfficeCustomerDetail, type OfficeCustomerPeriod, type OfficeCustomerSort } from '@/lib/localFirst/office';
 import { ConfirmDelete, EmptyState, FormField, PageHeader, money } from './ui';
 import { formatShopDate, orUndefined, statusLabel } from './officeFormat';
 import type { SectionProps } from './sections';
@@ -9,18 +9,29 @@ import type { SectionProps } from './sections';
 const PAGE_SIZE = 100;
 const TYPE_LABEL: Record<CustomerType, string> = { regular: 'Regular', student: 'Student', hostel: 'Hostel', other: 'Other' };
 const TYPES = (Object.keys(TYPE_LABEL) as CustomerType[]).map(value => ({ value, label: TYPE_LABEL[value] }));
+const VIEWS = [
+  { label: 'All customers', sort: 'name', repeatOnly: false },
+  { label: 'Highest spenders', sort: 'top', repeatOnly: false },
+  { label: 'Most frequent', sort: 'mostOrders', repeatOnly: false },
+  { label: 'Repeat customers', sort: 'top', repeatOnly: true },
+] satisfies { label: string; sort: OfficeCustomerSort; repeatOnly: boolean }[];
+const [DIRECTORY, HIGHEST_SPENDERS] = VIEWS;
+
+interface CustomersPageProps extends SectionProps {
+  initialRanking?: { customerId?: string };
+}
 
 interface Form { id: string | null; name: string; phone: string; alternatePhone: string; address: string; customerType: CustomerType; notes: string; lockIdentity: boolean }
 const blankForm: Form = { id: null, name: '', phone: '', alternatePhone: '', address: '', customerType: 'regular', notes: '', lockIdentity: false };
 
 /** Customers: search, add and edit, with each customer's order history. Only an administrator can delete. */
-export const CustomersPage = ({ account, onError, onNotice, onOpenOrder }: SectionProps) => {
+export const CustomersPage = ({ account, onError, onNotice, onOpenOrder, initialRanking }: CustomersPageProps) => {
   const [search, setSearch] = useState('');
-  const [sort, setSort] = useState<OfficeCustomerSort>('name');
-  const [repeatOnly, setRepeatOnly] = useState(false);
+  const [view, setView] = useState(initialRanking ? HIGHEST_SPENDERS : DIRECTORY);
+  const [period, setPeriod] = useState<OfficeCustomerPeriod>('allTime');
   const [page, setPage] = useState(0);
   const [customers, setCustomers] = useState<OfficeCustomer[] | null>(null);
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selectedId, setSelectedId] = useState<string | null>(initialRanking?.customerId ?? null);
   const [detail, setDetail] = useState<OfficeCustomerDetail | null>(null);
   const [form, setForm] = useState<Form | null>(null);
   const [saving, setSaving] = useState(false);
@@ -28,18 +39,20 @@ export const CustomersPage = ({ account, onError, onNotice, onOpenOrder }: Secti
   const reload = () => setTick(current => current + 1);
   const isAdmin = account.role === 'admin';
   const hasNextPage = (customers?.length ?? 0) > PAGE_SIZE;
+  const ranking = view !== DIRECTORY;
+  const selectedPeriod = ranking ? period : 'allTime';
 
   useEffect(() => {
     let live = true;
     setCustomers(null);
     // Fetch one extra row so Next is available only when there are more matches.
-    void listOfficeCustomers(search.trim(), page * PAGE_SIZE, PAGE_SIZE + 1, { sort, repeatOnly }).then(rows => {
+    void listOfficeCustomers(search.trim(), page * PAGE_SIZE, PAGE_SIZE + 1, { sort: view.sort, repeatOnly: view.repeatOnly, period: selectedPeriod }).then(rows => {
       if (!live) return;
       if (page > 0 && rows.length === 0) setPage(page - 1);
       else setCustomers(rows);
     }).catch(error => { if (live) onError(error); });
     return () => { live = false; };
-  }, [search, sort, repeatOnly, page, tick, onError]);
+  }, [search, view, selectedPeriod, page, tick, onError]);
 
   useEffect(() => {
     if (!selectedId) { setDetail(null); return undefined; }
@@ -81,20 +94,24 @@ export const CustomersPage = ({ account, onError, onNotice, onOpenOrder }: Secti
 
   return (
     <section className="counter-page">
-      <PageHeader title="Customers" subtitle="Everyone who has left laundry with you, with what they have billed." actions={<Button onClick={() => { setSelectedId(null); setForm(blankForm); }}>Add customer</Button>} />
-      <div className="counter-panel counter-filters">
-        <FormField label="Search customers"><Input value={search} placeholder="Name, mobile number or customer code" maxLength={100} onChange={event => { setSearch(event.target.value); setPage(0); }} /></FormField>
-        <FormField label="Sort customers">
-          <select value={sort} onChange={event => { setSort(event.target.value as OfficeCustomerSort); setPage(0); }}>
-            <option value="name">Name (A–Z)</option>
-            <option value="top">Top customers by amount billed</option>
-            <option value="mostOrders">Most orders</option>
-          </select>
-        </FormField>
-        <label className="counter-check">
-          <input type="checkbox" checked={repeatOnly} onChange={event => { setRepeatOnly(event.target.checked); setPage(0); }} />
-          Repeat customers only
-        </label>
+      <PageHeader title="Customers" actions={<Button onClick={() => { setSelectedId(null); setForm(blankForm); }}>Add customer</Button>} />
+      <div className="counter-panel">
+        <div className="counter-form-row" role="group" aria-label="Customer views">
+          {VIEWS.map(option => <button key={option.label} type="button" className="counter-touch" aria-pressed={view === option} onClick={() => { setView(option); setPage(0); }}>{option.label}</button>)}
+        </div>
+        <div className="counter-filters mt-3">
+          <FormField label="Search customers"><Input value={search} placeholder="Name, mobile number or customer code" maxLength={100} onChange={event => { setSearch(event.target.value); setPage(0); }} /></FormField>
+          {ranking && (
+            <FormField label="Period">
+              <select value={period} onChange={event => { setPeriod(event.target.value as OfficeCustomerPeriod); setPage(0); }}>
+                <option value="allTime">All time</option>
+                <option value="thisMonth">This month</option>
+                <option value="lastThreeMonths">Last 3 months</option>
+                <option value="thisYear">This year</option>
+              </select>
+            </FormField>
+          )}
+        </div>
       </div>
       <div className="counter-split">
         <div className="counter-panel counter-table-wrap">
@@ -105,15 +122,16 @@ export const CustomersPage = ({ account, onError, onNotice, onOpenOrder }: Secti
               <Button variant="outline" disabled={!hasNextPage} onClick={() => setPage(page + 1)}>Next page</Button>
             </nav>
           )}
-          {customers === null ? null : customers.length === 0 ? <EmptyState>{search.trim() || repeatOnly ? 'No customers match those filters.' : 'No customers yet. They are added automatically with their first order, or add one here.'}</EmptyState> : (
+          {customers === null ? null : customers.length === 0 ? <EmptyState>{search.trim() || ranking ? 'No customers match those filters.' : 'No customers yet. They are added automatically with their first order, or add one here.'}</EmptyState> : (
             <table className="counter-table">
-              <thead><tr><th>Name</th><th>Mobile</th><th className="num">Orders</th><th className="num">Billed</th><th>Last order</th></tr></thead>
-              <tbody>{customers.slice(0, PAGE_SIZE).map(customer => (
+              <thead><tr>{ranking && <th className="num">Rank</th>}<th>Name</th><th>Mobile</th><th className="num">Orders</th><th className="num">{ranking ? 'Total spent' : 'Billed'}</th><th>Last visit</th></tr></thead>
+              <tbody>{customers.slice(0, PAGE_SIZE).map((customer, index) => (
                 <tr key={customer.id} className={customer.id === selectedId ? 'counter-row-selected' : undefined}>
+                  {ranking && <td className="num">{page * PAGE_SIZE + index + 1}</td>}
                   <td><button type="button" className="counter-link-button" onClick={() => { setForm(null); setSelectedId(customer.id); }}>{customer.name}</button>{customer.hasDiscountRule && <> <span className="counter-badge good">Discount</span></>}</td>
                   <td>{customer.phone}</td>
                   <td className="num">{customer.orderCount}</td>
-                  <td className="num">{money(customer.billedMinor)}</td>
+                  <td className="num">{money(ranking ? customer.spentMinor : customer.billedMinor)}</td>
                   <td>{formatShopDate(customer.lastOrderAt)}</td>
                 </tr>
               ))}</tbody>
@@ -153,7 +171,8 @@ export const CustomersPage = ({ account, onError, onNotice, onOpenOrder }: Secti
               {detail.customer.notes && <><dt>Notes</dt><dd>{detail.customer.notes}</dd></>}
               <dt>Orders</dt><dd>{detail.customer.orderCount}</dd>
               <dt>Billed</dt><dd>{money(detail.customer.billedMinor)}</dd>
-              <dt>Last order</dt><dd>{formatShopDate(detail.customer.lastOrderAt)}</dd>
+              <dt>Total spent</dt><dd>{money(detail.customer.spentMinor)}</dd>
+              <dt>Last visit</dt><dd>{formatShopDate(detail.customer.lastOrderAt)}</dd>
             </dl>
             <p className="counter-table-note">Billed leaves out cancelled orders.</p>
             {detail.customer.hasDiscountRule && <p className="counter-settings-note">This customer has an automatic discount set by the administrator.</p>}
