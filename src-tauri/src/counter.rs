@@ -506,6 +506,7 @@ pub struct Quote {
 #[serde(rename_all = "camelCase")]
 pub struct Piece {
     pub id: String,
+    pub item_id: String,
     pub short_id: String,
     pub garment_id: String,
     pub garment: String,
@@ -2443,6 +2444,7 @@ async fn insert_lines_and_pieces(
                 let short = format!("{}{seq:04}-{position}", &day[2..]);
                 all_pieces.push(Piece {
                     id: pid.clone(),
+                    item_id: item_id.clone(),
                     short_id: short.clone(),
                     garment_id: line.garment_id.clone(),
                     garment: line.garment.clone(),
@@ -3863,7 +3865,7 @@ pub async fn record_payment(
             .await?
             .ok_or("Order not found.".into());
     }
-    let row = sqlx::query("SELECT total_amount,status FROM orders WHERE id=?")
+    let row = sqlx::query("SELECT total_amount,status,trashed_at FROM orders WHERE id=?")
         .bind(order_id)
         .fetch_optional(&mut *tx)
         .await
@@ -3873,6 +3875,10 @@ pub async fn record_payment(
     let status: String = row.try_get("status").map_err(db_err)?;
     if status == "cancelled" {
         return Err("Payments cannot be added to a cancelled order.".into());
+    }
+    let trashed_at: Option<String> = row.try_get("trashed_at").map_err(db_err)?;
+    if trashed_at.is_some() {
+        return Err("Payments cannot be added to a trashed order.".into());
     }
     let total_minor = (total * 100.0).round() as i64;
     let paid_minor = paid_amount_minor(&mut tx, order_id).await?;
@@ -4241,18 +4247,43 @@ pub async fn collect_order(
         .ok_or("Order not found.".into())
 }
 
-/// Hands the pieces of the chosen lines to the customer. Any part of an order can go at any time, paid
-/// or not; the hand-over that leaves nothing behind marks the order collected and needs the whole bill
-/// paid first. Handing over a line that is already with the customer changes nothing, so a repeated
-/// tap is harmless and needs no request key.
+enum PickupSelection<'a> {
+    Lines(&'a [String]),
+    Pieces(&'a [String]),
+}
+
+/// Hands over every waiting piece of the chosen bill lines.
 pub async fn hand_over_items(
     db: &DatabaseState,
     session: &CounterSession,
     order_id: &str,
     item_ids: &[String],
 ) -> Result<SavedOrder, String> {
+    hand_over(db, session, order_id, PickupSelection::Lines(item_ids)).await
+}
+
+/// Hands over specific pieces. Retrying the same IDs cannot hand over more garments.
+pub async fn hand_over_pieces(
+    db: &DatabaseState,
+    session: &CounterSession,
+    order_id: &str,
+    piece_ids: &[String],
+) -> Result<SavedOrder, String> {
+    hand_over(db, session, order_id, PickupSelection::Pieces(piece_ids)).await
+}
+
+/// The hand-over that leaves nothing behind needs the whole bill paid and marks it collected.
+async fn hand_over(
+    db: &DatabaseState,
+    session: &CounterSession,
+    order_id: &str,
+    selection: PickupSelection<'_>,
+) -> Result<SavedOrder, String> {
     let a = actor(session)?;
-    if item_ids.is_empty() {
+    let ids = match selection {
+        PickupSelection::Lines(ids) | PickupSelection::Pieces(ids) => ids,
+    };
+    if ids.is_empty() {
         return Err("Choose what the customer is taking.".into());
     }
     let mut tx = db.begin_counter_write().await?;
@@ -4267,14 +4298,35 @@ pub async fn hand_over_items(
     if status == "cancelled" {
         return Err("This order was cancelled. Nothing can be handed over.".into());
     }
-    let wanted: std::collections::HashSet<&str> = item_ids.iter().map(String::as_str).collect();
-    let lines: Vec<String> = sqlx::query_scalar("SELECT id FROM order_items WHERE order_id=?")
-        .bind(order_id)
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(db_err)?;
-    if wanted.iter().any(|id| !lines.iter().any(|line| line == id)) {
-        return Err("That line is not on this bill.".into());
+    let wanted: std::collections::HashSet<&str> = ids.iter().map(String::as_str).collect();
+    let pieces: Vec<(String, String, bool)> = sqlx::query_as(
+        "SELECT op.id,op.order_item_id,EXISTS(SELECT 1 FROM piece_matches m \
+         WHERE m.piece_id=op.id AND m.stage='collection') FROM order_pieces op WHERE op.order_id=?",
+    )
+    .bind(order_id)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(db_err)?;
+    match selection {
+        PickupSelection::Lines(_) => {
+            let lines: Vec<String> =
+                sqlx::query_scalar("SELECT id FROM order_items WHERE order_id=?")
+                    .bind(order_id)
+                    .fetch_all(&mut *tx)
+                    .await
+                    .map_err(db_err)?;
+            if wanted.iter().any(|id| !lines.iter().any(|line| line == id)) {
+                return Err("That line is not on this bill.".into());
+            }
+        }
+        PickupSelection::Pieces(_)
+            if wanted
+                .iter()
+                .any(|id| !pieces.iter().any(|(piece, _, _)| piece == id)) =>
+        {
+            return Err("That garment is not on this bill.".into());
+        }
+        PickupSelection::Pieces(_) => {}
     }
     if status == "collected" {
         tx.rollback().await.map_err(db_err)?;
@@ -4283,23 +4335,23 @@ pub async fn hand_over_items(
             .ok_or("Order not found.".into());
     }
     // Pieces still at the shop, and which of them go now.
-    let waiting = sqlx::query(
-        "SELECT op.id,op.order_item_id FROM order_pieces op WHERE op.order_id=? \
-         AND NOT EXISTS(SELECT 1 FROM piece_matches m WHERE m.piece_id=op.id AND m.stage='collection')",
-    )
-    .bind(order_id)
-    .fetch_all(&mut *tx)
-    .await
-    .map_err(db_err)?;
+    let mut waiting = 0;
     let mut going = Vec::new();
-    for piece in &waiting {
-        let item: String = piece.try_get("order_item_id").map_err(db_err)?;
-        if wanted.contains(item.as_str()) {
-            going.push(piece.try_get::<String, _>("id").map_err(db_err)?);
+    for (piece, item, handed_over) in pieces {
+        if handed_over {
+            continue;
+        }
+        waiting += 1;
+        let key = match selection {
+            PickupSelection::Lines(_) => &item,
+            PickupSelection::Pieces(_) => &piece,
+        };
+        if wanted.contains(key.as_str()) {
+            going.push(piece);
         }
     }
     let now = Utc::now().to_rfc3339();
-    let last = going.len() == waiting.len();
+    let last = going.len() == waiting;
     if last {
         let total: f64 = row.try_get("total_amount").map_err(db_err)?;
         let balance = (total * 100.0).round() as i64 - paid_amount_minor(&mut tx, order_id).await?;
@@ -4361,7 +4413,7 @@ async fn pieces_for_conn(
     connection: &mut sqlx::SqliteConnection,
     order: &str,
 ) -> Result<Vec<Piece>, String> {
-    let rows=sqlx::query("SELECT p.id,p.short_id,p.garment_id,p.garment_snapshot,p.service_snapshot,p.position,p.total,p.tagged,EXISTS(SELECT 1 FROM piece_matches m WHERE m.piece_id=p.id AND m.stage='packing') AS packing_matched,EXISTS(SELECT 1 FROM piece_matches m WHERE m.piece_id=p.id AND m.stage='collection') AS collection_matched FROM order_pieces p WHERE p.order_id=? ORDER BY p.position")
+    let rows=sqlx::query("SELECT p.id,p.order_item_id,p.short_id,p.garment_id,p.garment_snapshot,p.service_snapshot,p.position,p.total,p.tagged,EXISTS(SELECT 1 FROM piece_matches m WHERE m.piece_id=p.id AND m.stage='packing') AS packing_matched,EXISTS(SELECT 1 FROM piece_matches m WHERE m.piece_id=p.id AND m.stage='collection') AS collection_matched FROM order_pieces p WHERE p.order_id=? ORDER BY p.position")
         .bind(order).fetch_all(&mut *connection).await.map_err(db_err)?;
     rows.iter()
         .map(|r| {
@@ -4370,6 +4422,7 @@ async fn pieces_for_conn(
             Ok(Piece {
                 tagged: r.try_get::<i64, _>("tagged").map_err(db_err)? == 1,
                 id: r.try_get("id").map_err(db_err)?,
+                item_id: r.try_get("order_item_id").map_err(db_err)?,
                 short_id: r.try_get("short_id").map_err(db_err)?,
                 garment_id: r.try_get("garment_id").map_err(db_err)?,
                 garment: r.try_get("garment_snapshot").map_err(db_err)?,
@@ -6659,6 +6712,107 @@ mod counter_tests {
                 .unwrap_err(),
                 "Order not found."
             );
+            cleanup(db, path).await;
+        });
+    }
+
+    #[test]
+    fn exact_pickups_survive_reopening_and_retry_only_the_same_garments() {
+        tauri::async_runtime::block_on(async {
+            let path = fixture_path();
+            let db = DatabaseState::open(path.clone()).await;
+            let _admin = admin_fixture(&db).await;
+            let staff = staff_fixture(&db).await;
+            let saved = save_with_advance(&db, &staff, order_input(3), "three-shirts", None)
+                .await
+                .unwrap();
+            let other = save_with(&db, &staff, order_input(1), "another-shirt")
+                .await
+                .unwrap();
+            let order_id = &saved.order_id;
+            assert!(saved
+                .pieces
+                .iter()
+                .all(|piece| piece.item_id == saved.lines[0].item_id));
+            let first = &saved.pieces[0].id;
+            let second = &saved.pieces[1].id;
+            let third = &saved.pieces[2].id;
+
+            let mixed = [first.clone(), other.pieces[0].id.clone()];
+            assert_eq!(
+                hand_over_pieces(&db, &staff, order_id, &mixed)
+                    .await
+                    .unwrap_err(),
+                "That garment is not on this bill."
+            );
+            let repeated = [first.clone(), first.clone()];
+            let part = hand_over_pieces(&db, &staff, order_id, &repeated)
+                .await
+                .unwrap();
+            assert_eq!(part.status, "received");
+            assert_eq!(part.lines[0].handed_over_count, 1);
+            assert_eq!(part.paid_minor, 0);
+            assert!(part.pieces[0].collection_matched);
+            assert!(!part.pieces[1].collection_matched);
+            db.close_pools().await;
+            drop(db);
+
+            let db = DatabaseState::open(path.clone()).await;
+            let listed = search_orders(&db, &staff, &saved.order_number, 0, 50, Some("open"))
+                .await
+                .unwrap();
+            assert_eq!(listed.len(), 1);
+            assert_eq!((listed[0].handed_over_count, listed[0].piece_count), (1, 3));
+            let retried = hand_over_pieces(&db, &staff, order_id, std::slice::from_ref(first))
+                .await
+                .unwrap();
+            assert_eq!(retried.lines[0].handed_over_count, 1);
+
+            let first_payment = record_payment(
+                &db,
+                &staff,
+                order_id,
+                RecordPaymentInput {
+                    amount_minor: 100,
+                    method: "cash".into(),
+                    reference: None,
+                    idempotency_key: "three-shirts-cash".into(),
+                },
+            )
+            .await
+            .unwrap();
+            let part = hand_over_pieces(&db, &staff, order_id, std::slice::from_ref(second))
+                .await
+                .unwrap();
+            assert_eq!(part.lines[0].handed_over_count, 2);
+            assert_eq!(part.balance_minor, first_payment.balance_minor);
+            assert!(
+                hand_over_pieces(&db, &staff, order_id, std::slice::from_ref(third))
+                    .await
+                    .unwrap_err()
+                    .contains("before the last items go")
+            );
+            let paid = record_payment(
+                &db,
+                &staff,
+                order_id,
+                RecordPaymentInput {
+                    amount_minor: part.balance_minor,
+                    method: "upi".into(),
+                    reference: None,
+                    idempotency_key: "three-shirts-upi".into(),
+                },
+            )
+            .await
+            .unwrap();
+            assert!(!paid.pieces[2].collection_matched);
+            let final_order = hand_over_pieces(&db, &staff, order_id, std::slice::from_ref(third))
+                .await
+                .unwrap();
+            assert_eq!(final_order.status, "collected");
+            assert_eq!(final_order.lines[0].handed_over_count, 3);
+            assert_eq!(final_order.balance_minor, 0);
+            assert_eq!(final_order.payments.len(), 2);
             cleanup(db, path).await;
         });
     }
@@ -11110,7 +11264,7 @@ mod counter_tests {
     }
 
     #[test]
-    fn a_split_payment_is_refused_on_a_cancelled_or_trashed_bill() {
+    fn payments_are_refused_on_cancelled_or_trashed_bills() {
         tauri::async_runtime::block_on(async {
             let path = fixture_path();
             let db = DatabaseState::open(path.clone()).await;
@@ -11134,6 +11288,17 @@ mod counter_tests {
             .await
             .unwrap_err();
             assert!(err.contains("cancelled"), "{err}");
+            assert_eq!(
+                record_payment(
+                    &db,
+                    &admin,
+                    &cancelled.order_id,
+                    settle(100, "single-cancelled"),
+                )
+                .await
+                .unwrap_err(),
+                "Payments cannot be added to a cancelled order."
+            );
             let trashed = ready_order(&db, &staff, order_input(1), "split-trash", None).await;
             trash_order(&db, &admin, &trashed.order_id).await.unwrap();
             let err = record_split_payment(
@@ -11145,6 +11310,23 @@ mod counter_tests {
             .await
             .unwrap_err();
             assert!(err.contains("trashed"), "{err}");
+            assert_eq!(
+                record_payment(
+                    &db,
+                    &admin,
+                    &trashed.order_id,
+                    settle(100, "single-trashed"),
+                )
+                .await
+                .unwrap_err(),
+                "Payments cannot be added to a trashed order."
+            );
+            assert!(get_saved(&db, &trashed.order_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .payments
+                .is_empty());
             cleanup(db, path).await;
         });
     }

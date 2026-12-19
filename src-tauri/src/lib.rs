@@ -109,6 +109,7 @@ where
             counter_search_orders,
             counter_order_queue_counts,
             counter_hand_over_items,
+            counter_hand_over_pieces,
             counter_get_order,
             counter_record_payment,
             counter_record_split_payment,
@@ -270,6 +271,15 @@ async fn counter_hand_over_items(
     item_ids: Vec<String>,
 ) -> Result<counter::SavedOrder, String> {
     counter::hand_over_items(&state, &session, &order_id, &item_ids).await
+}
+#[tauri::command]
+async fn counter_hand_over_pieces(
+    state: State<'_, DatabaseState>,
+    session: State<'_, CounterSession>,
+    order_id: String,
+    piece_ids: Vec<String>,
+) -> Result<counter::SavedOrder, String> {
+    counter::hand_over_pieces(&state, &session, &order_id, &piece_ids).await
 }
 #[tauri::command]
 async fn counter_order_queue_counts(

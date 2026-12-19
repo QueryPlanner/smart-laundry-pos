@@ -1,9 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import type { CounterOrderLine } from '../counter';
-import { finishesOrder, piecesGoing, pickupLabel, pickupState, remaining, rupees, suggestedPaymentMinor, waitingLineIds } from './pickup';
+import type { CounterOrderLine, CounterPiece } from '../counter';
+import { allQuantities, chosenQuantity, finishesOrder, piecesGoing, pickupLabel, pickupState, remaining, rupees, selectedPieceIds, suggestedPaymentMinor } from './pickup';
 
 const line = (itemId: string, pieceCount: number, lineTotalMinor: number, handedOverCount = 0): CounterOrderLine => ({
-  itemId, garment: 'Shirt', service: 'Iron', quantity: pieceCount, unitPriceMinor: lineTotalMinor / pieceCount, lineTotalMinor, pieceCount, handedOverCount,
+  itemId, garmentId: 'shirt', serviceId: 'iron', garment: 'Shirt', service: 'Iron', quantity: pieceCount, unitPriceMinor: lineTotalMinor / pieceCount, lineTotalMinor, pieceCount, handedOverCount,
 });
 // 3 shirts ironed (₹30) and 2 dry cleaned (₹200): ₹230 before any discount.
 const iron = line('iron', 3, 3000);
@@ -39,51 +39,68 @@ describe('lines still at the shop', () => {
     expect(remaining(line('a', 3, 300, 4))).toBe(0);
   });
 
-  it('starts with every line that still has something to hand over', () => {
-    expect(waitingLineIds([line('gone', 2, 200, 2), iron, dry])).toEqual(['iron', 'dry']);
+  it('selects every piece still at the shop for collection in full', () => {
+    expect(allQuantities([line('gone', 2, 200, 2), iron, dry])).toEqual({ gone: 0, iron: 3, dry: 2 });
   });
 
-  it('counts the pieces leaving with the chosen lines and knows when they are the last', () => {
+  it('clamps stale selections to the pieces still at the shop', () => {
+    expect(chosenQuantity(line('a', 3, 300, 1), { a: 3 })).toBe(2);
+    expect(chosenQuantity(line('a', 3, 300, 1), { a: -1 })).toBe(0);
+  });
+
+  it('counts the chosen pieces and knows when they are the last', () => {
     const partly = line('dry', 2, 20000, 1);
-    expect(piecesGoing([iron, partly], ['iron'])).toBe(3);
-    expect(piecesGoing([iron, partly], ['dry'])).toBe(1);
-    expect(finishesOrder([iron, partly], ['iron'])).toBe(false);
-    expect(finishesOrder([iron, partly], ['iron', 'dry'])).toBe(true);
-    expect(finishesOrder([line('gone', 1, 100, 1)], ['gone']), 'nothing leaves').toBe(false);
+    expect(piecesGoing([iron, partly], { iron: 1, dry: 1 })).toBe(2);
+    expect(piecesGoing([iron, partly], { dry: 2 })).toBe(1);
+    expect(finishesOrder([iron, partly], { iron: 2, dry: 1 })).toBe(false);
+    expect(finishesOrder([iron, partly], { iron: 3, dry: 1 })).toBe(true);
+    expect(finishesOrder([line('gone', 1, 100, 1)], { gone: 1 }), 'nothing leaves').toBe(false);
+  });
+});
+
+describe('selectedPieceIds', () => {
+  it('takes only the requested waiting pieces from each line in tag order', () => {
+    const piece = (itemId: string, position: number, collectionMatched = false): CounterPiece => ({
+      id: `p${position}`, itemId, shortId: String(position), garmentId: 'shirt', garment: 'Shirt', service: itemId,
+      position, total: 5, matched: collectionMatched, packingMatched: false, collectionMatched, tagged: true,
+    });
+    const pieces = [piece('iron', 1, true), piece('iron', 2), piece('dry', 3), piece('iron', 4), piece('other', 5)];
+    const request = { iron: 1, dry: 1 };
+    expect(selectedPieceIds(pieces, request)).toEqual(['p2', 'p3']);
+    expect(request).toEqual({ iron: 1, dry: 1 });
   });
 });
 
 describe('suggestedPaymentMinor', () => {
   const order = { totalMinor: 23000, balanceMinor: 23000, lines: [iron, dry] };
 
-  it('asks for the share of the chosen lines', () => {
-    expect(suggestedPaymentMinor(order, ['iron'])).toBe(3000);
+  it('asks for the share of one garment from a combined line', () => {
+    expect(suggestedPaymentMinor(order, { iron: 1 })).toBe(1000);
   });
 
   it('spreads a discount over the lines in proportion', () => {
-    // 10% off the whole bill: the ironing share is ₹27.
-    expect(suggestedPaymentMinor({ ...order, totalMinor: 20700, balanceMinor: 20700 }, ['iron'])).toBe(2700);
+    expect(suggestedPaymentMinor({ ...order, totalMinor: 20700, balanceMinor: 20700 }, { iron: 2, dry: 1 })).toBe(10800);
   });
 
   it('counts only the pieces of a line that are still at the shop', () => {
     const half = { ...order, lines: [iron, line('dry', 2, 20000, 1)] };
-    expect(suggestedPaymentMinor(half, ['dry'])).toBe(10000);
+    expect(suggestedPaymentMinor(half, { dry: 2 })).toBe(10000);
   });
 
   it('asks for the whole balance when the chosen lines are the last ones', () => {
-    expect(suggestedPaymentMinor({ ...order, balanceMinor: 20000 }, ['iron', 'dry'])).toBe(20000);
+    expect(suggestedPaymentMinor({ ...order, balanceMinor: 20000 }, { iron: 3, dry: 2 })).toBe(20000);
   });
 
   it('never asks for more than the balance', () => {
-    expect(suggestedPaymentMinor({ ...order, balanceMinor: 1000 }, ['iron'])).toBe(1000);
+    expect(suggestedPaymentMinor({ ...order, balanceMinor: 1000 }, { iron: 2 })).toBe(1000);
   });
 
   it('asks for nothing with nothing chosen, nothing owed, or a free bill', () => {
-    expect(suggestedPaymentMinor(order, [])).toBe(0);
-    expect(suggestedPaymentMinor({ ...order, balanceMinor: 0 }, ['iron'])).toBe(0);
+    expect(suggestedPaymentMinor(order, {})).toBe(0);
+    expect(suggestedPaymentMinor({ ...order, balanceMinor: 0 }, { iron: 1 })).toBe(0);
     const free = { totalMinor: 0, balanceMinor: 100, lines: [line('a', 1, 0), line('b', 1, 0)] };
-    expect(suggestedPaymentMinor(free, ['a'])).toBe(0);
+    expect(suggestedPaymentMinor(free, { a: 1 })).toBe(0);
     const pieceless = { totalMinor: 500, balanceMinor: 500, lines: [{ ...line('a', 1, 500), pieceCount: 0 }, line('b', 1, 500)] };
-    expect(suggestedPaymentMinor(pieceless, ['a'])).toBe(0);
+    expect(suggestedPaymentMinor(pieceless, { a: 1 })).toBe(0);
   });
 });

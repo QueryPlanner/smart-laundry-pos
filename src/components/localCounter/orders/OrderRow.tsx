@@ -42,7 +42,9 @@ export const OrderRow = ({ order, isAdmin, busy, onOpen, onCustomer, onPreviewBi
       <button type="button" className="counter-order-open" aria-label={`Open bill ${order.orderNumber}`} disabled={busy} onClick={() => onOpen(order.id)}>
         <BillNumber number={order.orderNumber} />
         <span className="counter-order-items">{order.itemsText || '—'}</span>
-        <span className={`counter-pickup-chip ${state}`}>{pickupLabel(state)}</span>
+        <span className={`counter-pickup-chip ${state}`}>
+          {state === 'part' ? `Partially collected — ${order.handedOverCount} of ${order.pieceCount} garments` : pickupLabel(state)}
+        </span>
         <span className="counter-order-amount">{money(order.totalMinor)}{owed && <small>{`Due ${money(order.balanceMinor)}`}</small>}</span>
       </button>
       <div className="counter-order-customer">

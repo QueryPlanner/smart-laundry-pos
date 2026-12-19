@@ -34,7 +34,7 @@ describe('OrderRow', () => {
   });
 
   it.each([
-    ['part collected', { handedOverCount: 3 }, 'Part collected'],
+    ['part collected', { handedOverCount: 3 }, 'Partially collected — 3 of 5 garments'],
     ['collected', { status: 'collected', handedOverCount: 5, balanceMinor: 0 }, 'Collected'],
     ['cancelled', { status: 'cancelled', balanceMinor: 1000 }, 'Cancelled'],
   ])('says when an order is %s, with nothing due', (_label, over, words) => {

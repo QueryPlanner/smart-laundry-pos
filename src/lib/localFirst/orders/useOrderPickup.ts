@@ -1,78 +1,60 @@
 import { useRef, useState } from 'react';
-import { getCounterOrder, handOverCounterItems, recordCounterPayment, recordCounterSplitPayment } from '../counter';
-import type { CounterPaymentMethod, CounterRecordSplitPaymentInput, CounterSavedOrder } from '../counter';
+import { getCounterOrder, handOverCounterPieces, recordCounterPayment, recordCounterSplitPayment } from '../counter';
+import type { CounterPaymentMethod, CounterRecordPaymentInput, CounterRecordSplitPaymentInput, CounterSavedOrder } from '../counter';
 import { parsePaymentAmountMinor, rupeesText } from '../payment';
-import { finishesOrder, piecesGoing, rupees, suggestedPaymentMinor, waitingLineIds } from './pickup';
+import { allQuantities, finishesOrder, piecesGoing, remaining, rupees, selectedPieceIds, suggestedPaymentMinor } from './pickup';
+import type { PickupMode, PickupQuantities } from './pickup';
 
 const AMOUNT_NOT_VALID = 'Enter the amount as a number such as 240 or 240.50.';
 const SPLIT_NOT_POSITIVE = 'Enter a positive Cash amount and a positive UPI amount.';
-const NOTHING_CHOSEN = 'Tick what the customer is taking, or enter an amount.';
+const RECOVERY_UNAVAILABLE = 'The saved payment or pickup could not be read. Reopen the app before trying again.';
 
-/** The existing single methods, plus the one screen-only option that writes a Cash and a UPI row. */
-export type PickupMethod = CounterPaymentMethod | 'split';
-export const SPLIT_METHOD: PickupMethod = 'split';
+export type PickupMethod = CounterPaymentMethod | 'split' | 'none';
 
-/**
- * One idempotency key for one payment. A retry of the same payment keeps its key, because the native side
- * refuses a key reused for a different payload. A different payment gets a new key, and so does the next
- * payment after a success or after the balance changed.
- */
-export class PaymentKey {
-  private key: string | null = null;
-  private payment = '';
+type Payment =
+  | { kind: 'single'; input: CounterRecordPaymentInput }
+  | { kind: 'split'; input: CounterRecordSplitPaymentInput };
 
-  keyFor(payment: string): string {
-    if (this.key === null || payment !== this.payment) {
-      this.key = crypto.randomUUID();
-      this.payment = payment;
-    }
-    return this.key;
-  }
-
-  rotate(): void {
-    this.key = null;
-  }
+interface PendingAction {
+  payment: Payment | null;
+  paymentRecorded: boolean;
+  pieceIds: string[];
 }
 
-/** The message shown for a failed call, the same wording the counter screen uses. */
-export const errorText = (error: unknown): string => error instanceof Error ? error.message : String(error || 'Something went wrong.');
-
 const pieces = (n: number) => `${n} ${n === 1 ? 'piece' : 'pieces'}`;
+const balanceRequired = (amount: number) => `These are the last items. Take the whole balance first (${rupees(amount)} more).`;
+
+/** Server responses that guarantee the requested action refused to write. Other failures can be retried. */
+const refused = (error: unknown): boolean => {
+  const message = error instanceof Error ? error.message : String(error);
+  return /^(Order not found\.|Payment request key was already used for a different payment\.|(The split payment|Payment) cannot exceed the outstanding balance\.|Payments cannot be added to a (cancelled|trashed) order\.|That garment is not on this bill\.|This order was cancelled\. Nothing can be handed over\.|This order still has .+ to pay\. Take the payment before the last items go\.)$/.test(message);
+};
 
 export interface OrderPickup {
-  /** The bill lines ticked to go now. */
-  chosen: string[];
-  toggle(itemId: string): void;
-  /** The amount box: the suggested share until the cashier types something else. */
+  mode: PickupMode;
+  setMode(mode: PickupMode): void;
+  quantities: PickupQuantities;
+  setQuantity(itemId: string, quantity: number): void;
+  going: number;
+  left: number;
   amount: string;
   setAmount(text: string): void;
   method: PickupMethod;
-  setMethod(method: PickupMethod): void;
-  /** The two amount boxes shown when `method` is `split`. */
+  setMethod(value: PickupMethod): void;
   splitCash: string;
   setSplitCash(text: string): void;
   splitUpi: string;
   setSplitUpi(text: string): void;
-  /** What the two split boxes add up to, and the balance that would remain. */
   splitTotalMinor: number;
   splitRemainingMinor: number;
-  /** The split was saved and only the hand-over is left; the amounts are not sent again. */
-  splitSaved: boolean;
-  splitPending: boolean;
-  /** Why the button cannot do what it says, or empty. */
+  pending: boolean;
+  paymentRecorded: boolean;
   problem: string;
-  /** The words on the one button, for example "Receive ₹30.00 and hand over 3 pieces". */
   action: string;
   busy: boolean;
   submit(): Promise<void>;
 }
 
-/**
- * The pickup box on the order page: tick the lines the customer takes, take what they pay now, and do
- * both with one button. The payment is saved first, so lines that need it can go. Any part may go unpaid
- * except the last, which needs the whole bill paid. A split is one native request that writes a Cash and
- * a UPI settlement together.
- */
 export const useOrderPickup = (o: {
   order: CounterSavedOrder;
   onOrder(order: CounterSavedOrder): void;
@@ -80,140 +62,153 @@ export const useOrderPickup = (o: {
   onNotice(message: string): void;
 }): OrderPickup => {
   const { order } = o;
-  const [chosen, setChosen] = useState<string[]>(() => waitingLineIds(order.lines));
-  // Null means "follow the suggestion", so ticking a line updates the amount until the cashier types one.
+  const storageKey = `counter-order-action:${order.orderId}`;
+  // Keep the exact IDs and payment key before an IPC call. They must survive an uncertain reply
+  // and opening the order again, even when the refreshed balance or available pieces have changed.
+  const [actionToRetry, setActionToRetry] = useState<PendingAction | 'unavailable' | null>(() => {
+    try {
+      const stored = JSON.parse(localStorage.getItem(storageKey) ?? 'null') as PendingAction | null;
+      if (stored === null) return null;
+      if (!Array.isArray(stored.pieceIds) || typeof stored.paymentRecorded !== 'boolean') return 'unavailable';
+      if (stored.payment !== null && !stored.payment?.input?.idempotencyKey) return 'unavailable';
+      return stored;
+    } catch {
+      return 'unavailable';
+    }
+  });
+  const pending = actionToRetry && actionToRetry !== 'unavailable' ? actionToRetry : null;
+  const [mode, setMode] = useState<PickupMode>('all');
+  const [quantitiesChosen, setQuantitiesChosen] = useState<PickupQuantities>({});
   const [typed, setTyped] = useState<string | null>(null);
   const [method, setMethod] = useState<PickupMethod>('cash');
-  const [splitCash, setSplitCashText] = useState('');
-  const [splitUpi, setSplitUpiText] = useState('');
-  const [splitSaved, setSplitSaved] = useState(false);
-  const [pendingSplit, setPendingSplit] = useState<CounterRecordSplitPaymentInput | null>(null);
+  const [splitCash, setSplitCash] = useState('');
+  const [typedUpi, setTypedUpi] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const [payments] = useState(() => new PaymentKey());
   const running = useRef(false);
 
-  const suggested = suggestedPaymentMinor(order, chosen);
+  const quantities = mode === 'all' ? allQuantities(order.lines) : mode === 'some' ? quantitiesChosen : {};
+  const going = piecesGoing(order.lines, quantities);
+  const left = order.lines.reduce((sum, line) => sum + remaining(line), 0) - going;
+  const finishing = finishesOrder(order.lines, quantities);
+  const balance = Math.max(0, order.balanceMinor);
+  const suggested = mode === 'payment' ? balance : suggestedPaymentMinor(order, quantities);
   const amount = typed ?? (suggested > 0 ? rupeesText(suggested) : '');
-  const amountMinor = parsePaymentAmountMinor(amount);
-  const going = piecesGoing(order.lines, chosen);
-  const finishing = finishesOrder(order.lines, chosen);
-  const split = method === SPLIT_METHOD;
-  const splitMode = split && !splitSaved;
+  const amountMinor = method === 'none' ? 0 : parsePaymentAmountMinor(amount);
   const cashMinor = parsePaymentAmountMinor(splitCash);
+  const suggestedUpi = cashMinor && cashMinor < suggested ? rupeesText(suggested - cashMinor) : '';
+  const splitUpi = typedUpi ?? suggestedUpi;
   const upiMinor = parsePaymentAmountMinor(splitUpi);
-  const splitTotalMinor = cashMinor !== null && upiMinor !== null ? cashMinor + upiMinor : 0;
-  const splitRemainingMinor = Math.max(0, order.balanceMinor - splitTotalMinor);
-  const payingMinor = splitMode ? splitTotalMinor : split ? 0 : (amountMinor ?? 0);
-  const cashPayingMinor = splitMode ? (cashMinor ?? 0) : 0;
-  const upiPayingMinor = splitMode ? (upiMinor ?? 0) : 0;
+  const cash = cashMinor ?? 0;
+  const upi = upiMinor ?? 0;
+  const splitTotalMinor = cash + upi;
+  const splitRemainingMinor = Math.max(0, balance - splitTotalMinor);
+  const split = method === 'split';
+  const payingMinor = split ? splitTotalMinor : (amountMinor ?? 0);
 
   const problemOf = (): string => {
-    if (pendingSplit) return '';
-    if (splitSaved && split) {
-      if (going === 0) return NOTHING_CHOSEN;
-      if (finishing && order.balanceMinor > 0) {
-        return `These are the last items: take the whole balance first (${rupees(order.balanceMinor)} more).`;
-      }
-      return '';
-    }
+    if (actionToRetry === 'unavailable') return RECOVERY_UNAVAILABLE;
+    if (pending) return '';
     if (split) {
       if (cashMinor === null || upiMinor === null) return AMOUNT_NOT_VALID;
       if (cashMinor <= 0 || upiMinor <= 0) return SPLIT_NOT_POSITIVE;
-      if (splitTotalMinor > order.balanceMinor) return `The combined amount cannot be more than the balance of ${rupees(order.balanceMinor)}.`;
-      if (finishing && order.balanceMinor - splitTotalMinor > 0) {
-        return `These are the last items: take the whole balance first (${rupees(order.balanceMinor - splitTotalMinor)} more).`;
-      }
-      return '';
+      if (payingMinor > balance) return `The combined amount cannot be more than the balance of ${rupees(balance)}.`;
+    } else {
+      if (amountMinor === null) return AMOUNT_NOT_VALID;
+      if (payingMinor > balance) return `The amount cannot be more than the balance of ${rupees(balance)}.`;
     }
-    if (amountMinor === null) return AMOUNT_NOT_VALID;
-    if (amountMinor > order.balanceMinor) return `The amount cannot be more than the balance of ${rupees(order.balanceMinor)}.`;
-    if (amountMinor === 0 && going === 0) return NOTHING_CHOSEN;
-    if (finishing && order.balanceMinor - amountMinor > 0) {
-      return `These are the last items: take the whole balance first (${rupees(order.balanceMinor - amountMinor)} more).`;
+    if (going === 0 && payingMinor === 0) {
+      return mode === 'payment' ? 'Enter an amount to receive.' : 'Choose what the customer is collecting, or select Payment only.';
     }
+    if (mode === 'some' && going === 0) return 'Choose what the customer is collecting, or select Payment only.';
+    if (finishing && balance > payingMinor) return balanceRequired(balance - payingMinor);
     return '';
   };
   const problem = problemOf();
-  const paying = splitMode && cashMinor !== null && upiMinor !== null && cashMinor > 0 && upiMinor > 0
+  const paying = split && cashMinor && upiMinor
     ? `Receive ${rupees(cashMinor)} Cash + ${rupees(upiMinor)} UPI`
     : !split && payingMinor > 0 ? `Receive ${rupees(payingMinor)}` : '';
   const handing = going > 0 ? `hand over ${pieces(going)}` : '';
-  const action = pendingSplit ? 'Retry Cash + UPI payment' : paying && handing ? `${paying} and ${handing}` : paying || (handing && `Hand over ${pieces(going)}`) || 'Hand over';
+  const action = pending
+    ? (pending.payment && !pending.paymentRecorded ? 'Retry payment' : 'Retry pickup')
+    : paying && handing ? `${paying} and ${handing}` : paying || (handing && `Hand over ${pieces(going)}`) || 'Confirm';
 
-  const setSplitCash = (text: string) => {
-    if (pendingSplit) return;
-    setSplitCashText(text);
-    setSplitSaved(false);
+  const remember = (next: PendingAction | null) => {
+    if (next) localStorage.setItem(storageKey, JSON.stringify(next));
+    else localStorage.removeItem(storageKey);
+    setActionToRetry(next);
   };
-  const setSplitUpi = (text: string) => {
-    if (pendingSplit) return;
-    setSplitUpiText(text);
-    setSplitSaved(false);
+
+  const resetAmounts = () => {
+    setTyped(null);
+    setSplitCash('');
+    setTypedUpi(null);
+  };
+
+  const newAction = (): PendingAction => {
+    const pieceIds = selectedPieceIds(order.pieces, quantities);
+    if (pieceIds.length !== going) throw new Error('The order changed. Reopen the bill and choose the garments again.');
+    if (method === 'none' || payingMinor <= 0) return { payment: null, paymentRecorded: false, pieceIds };
+    const idempotencyKey = crypto.randomUUID();
+    const payment: Payment = method === 'split'
+      ? { kind: 'split', input: { cashMinor: cash, upiMinor: upi, idempotencyKey } }
+      : { kind: 'single', input: { amountMinor: payingMinor, method, idempotencyKey } };
+    return { payment, paymentRecorded: false, pieceIds };
   };
 
   const submit = async () => {
     if (running.current || problem) return;
     running.current = true;
     setBusy(true);
-    const splitNow = method === SPLIT_METHOD && !splitSaved;
-    // The guard above rejects any state without whole amounts, so the button only submits valid ones.
-    const paid = payingMinor;
-    const cash = cashPayingMinor;
-    const upi = upiPayingMinor;
-    const lines = chosen.filter(id => order.lines.some(line => line.itemId === id && line.pieceCount > line.handedOverCount));
-    let current = order;
+    let operation = pending;
     try {
-      if (splitNow) {
-        const request = pendingSplit ?? {
-          cashMinor: cash,
-          upiMinor: upi,
-          idempotencyKey: crypto.randomUUID(),
-        };
-        setPendingSplit(request);
-        current = await recordCounterSplitPayment(order.orderId, request);
-        setPendingSplit(null);
-        // A successful payment response is enough to retry handover safely, even if reading
-        // the bill back after a handover error also fails.
-        setSplitCashText('');
-        setSplitUpiText('');
-        setSplitSaved(true);
-        o.onOrder(current);
-      } else if (paid > 0) {
-        const idempotencyKey = payments.keyFor(JSON.stringify([order.orderId, paid, method]));
-        current = await recordCounterPayment(order.orderId, { amountMinor: paid, method: method as CounterPaymentMethod, idempotencyKey });
-        payments.rotate();
-        o.onOrder(current);
+      if (!operation) {
+        operation = newAction();
+        remember(operation);
       }
-      if (lines.length > 0 && splitNow && finishing && current.balanceMinor > 0) {
-        throw new Error(`These are the last items: take the whole balance first (${rupees(current.balanceMinor)} more).`);
+      let current = order;
+      if (operation.payment && !operation.paymentRecorded) {
+        const { payment } = operation;
+        current = payment.kind === 'split'
+          ? await recordCounterSplitPayment(order.orderId, payment.input)
+          : await recordCounterPayment(order.orderId, payment.input);
+        o.onOrder(current);
+        if (operation.pieceIds.length) {
+          operation = { ...operation, paymentRecorded: true };
+          remember(operation);
+        }
       }
-      if (lines.length > 0) {
-        current = await handOverCounterItems(order.orderId, lines);
+      if (operation.pieceIds.length) {
+        current = await handOverCounterPieces(order.orderId, operation.pieceIds);
         o.onOrder(current);
       }
-      const said = [
-        splitNow ? `Received ${rupees(paid)} (${rupees(cash)} Cash + ${rupees(upi)} UPI).` : paid > 0 ? `Received ${rupees(paid)}.` : '',
-        going > 0 ? `${pieces(going)} handed over.` : '',
+      remember(null);
+      const paid = operation.payment;
+      const received = paid?.kind === 'split'
+        ? `Received ${rupees(paid.input.cashMinor + paid.input.upiMinor)} (${rupees(paid.input.cashMinor)} Cash + ${rupees(paid.input.upiMinor)} UPI).`
+        : paid ? `Received ${rupees(paid.input.amountMinor)}.` : '';
+      o.onNotice([
+        received,
+        operation.pieceIds.length ? `${pieces(operation.pieceIds.length)} handed over.` : '',
         current.status === 'collected' ? 'Order collected.' : '',
-      ];
-      o.onNotice(said.filter(Boolean).join(' '));
-      setChosen(waitingLineIds(current.lines));
-      setTyped(null);
-      setSplitCashText('');
-      setSplitUpiText('');
-      setSplitSaved(false);
+      ].filter(Boolean).join(' '));
+      setMode('all');
+      setQuantitiesChosen({});
+      setMethod('cash');
+      resetAmounts();
     } catch (error) {
-      if (splitNow && current === order && /^(The split payment cannot exceed the outstanding balance|Payments cannot be added to a (cancelled|trashed) order|Order not found)\.$/.test(errorText(error))) {
-        setPendingSplit(null);
-      }
       o.onError(error);
-      // The payment may have gone through before the hand-over failed: show the order as it is now.
+      if (operation && refused(error)) {
+        try {
+          remember(null);
+          if (operation.paymentRecorded) {
+            setMethod('cash');
+            setTyped('');
+          }
+        } catch (storageError) { o.onError(storageError); }
+      }
       try {
         const fresh = await getCounterOrder(order.orderId);
-        if (fresh) {
-          if (!split && fresh.balanceMinor !== order.balanceMinor) payments.rotate();
-          o.onOrder(fresh);
-        }
+        if (fresh) o.onOrder(fresh);
       } catch (refetchError) { o.onError(refetchError); }
     } finally {
       running.current = false;
@@ -222,20 +217,28 @@ export const useOrderPickup = (o: {
   };
 
   return {
-    chosen,
-    toggle: itemId => setChosen(current => (current.includes(itemId) ? current.filter(id => id !== itemId) : [...current, itemId])),
+    mode,
+    setMode: value => {
+      setMode(value);
+      if (value !== 'some' && method === 'none') setMethod('cash');
+      resetAmounts();
+    },
+    quantities,
+    setQuantity: (itemId, quantity) => setQuantitiesChosen(current => ({ ...current, [itemId]: quantity })),
+    going,
+    left,
     amount,
     setAmount: setTyped,
     method,
-    setMethod: value => { if (!pendingSplit) setMethod(value); },
+    setMethod,
     splitCash,
     setSplitCash,
     splitUpi,
-    setSplitUpi,
+    setSplitUpi: setTypedUpi,
     splitTotalMinor,
     splitRemainingMinor,
-    splitSaved,
-    splitPending: pendingSplit !== null,
+    pending: pending !== null,
+    paymentRecorded: pending?.paymentRecorded ?? false,
     problem,
     action,
     busy,

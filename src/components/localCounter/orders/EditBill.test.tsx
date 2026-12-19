@@ -27,7 +27,7 @@ const catalogue: CounterCatalogue = {
     { garmentId: 'old', serviceId: 'wash', priceMinor: 100, configured: true, available: true, version: 1 },
   ],
 };
-const piece = (over: Partial<CounterPiece> = {}): CounterPiece => ({ id: 'p', shortId: 's', garmentId: 'shirt', garment: 'Shirt', service: 'Wash', position: 1, total: 1, matched: false, packingMatched: false, collectionMatched: false, tagged: true, ...over });
+const piece = (over: Partial<CounterPiece> = {}): CounterPiece => ({ id: 'p', itemId: 'i', shortId: 's', garmentId: 'shirt', garment: 'Shirt', service: 'Wash', position: 1, total: 1, matched: false, packingMatched: false, collectionMatched: false, tagged: true, ...over });
 const order = (over: Partial<CounterSavedOrder> = {}): CounterSavedOrder => ({
   orderId: 'o-1', orderNumber: '202611060001', customerName: 'Rita Mehta', customerPhone: '9876543210', receivedAt: '2026-11-06T06:00:00Z', promisedAt: '2026-11-08T11:30:00Z', status: 'received',
   totalMinor: 6000, subtotalMinor: 6000, discountMinor: 0, manualDiscountMinor: 0, paidMinor: 6000, balanceMinor: 0, paymentStatus: 'paid', collectedAt: null, refundDueMinor: 0,
